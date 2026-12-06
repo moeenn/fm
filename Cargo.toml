@@ -1,0 +1,9 @@
+[package]
+name = "fm"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+fuzzy-matcher = "0.3.7"
+open = "5.4.5"
+ratatui = "0.30"
