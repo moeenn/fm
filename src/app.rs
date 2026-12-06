@@ -10,7 +10,11 @@ use ratatui::{
     widgets::{ListState, TableState},
 };
 
-use crate::{bookmarks::Bookmarks, config::Config};
+use crate::{
+    bookmarks::Bookmarks,
+    config::Config,
+    devices::{self, Device},
+};
 
 /// Keystrokes closer together than this extend the jump-to prefix.
 const JUMP_TIMEOUT: Duration = Duration::from_millis(1000);
@@ -18,6 +22,7 @@ const JUMP_TIMEOUT: Duration = Duration::from_millis(1000);
 #[derive(Debug, Clone, Copy)]
 pub enum Action {
     Find,
+    Devices,
     Bookmark,
     RemoveBookmark,
     Quit,
@@ -27,6 +32,7 @@ impl Action {
     pub fn label(self) -> &'static str {
         match self {
             Action::Find => "Find",
+            Action::Devices => "Devices",
             Action::Bookmark => "Add Bookmark",
             Action::RemoveBookmark => "Remove bookmark",
             Action::Quit => "Quit",
@@ -38,7 +44,13 @@ impl Action {
 pub enum MenuKind {
     Actions,
     Bookmarks,
+    Devices,
+    /// Yes/No prompt before unmounting `App::pending_unmount`.
+    ConfirmUnmount,
 }
+
+/// Entries of the unmount confirmation menu; the first is selected by default.
+pub const CONFIRM_CHOICES: [&str; 2] = ["No", "Yes"];
 
 pub struct Menu {
     pub kind: MenuKind,
@@ -81,6 +93,10 @@ pub struct App {
     /// `Some` while a popup menu is open.
     pub menu: Option<Menu>,
     bookmarks: Bookmarks,
+    /// Removable devices, as listed when the devices menu was last opened.
+    devices: Vec<Device>,
+    /// Device awaiting confirmation in the `ConfirmUnmount` menu.
+    pub pending_unmount: Option<Device>,
     pub should_quit: bool,
     matcher: SkimMatcherV2,
     /// Prefix typed so far for jump-to, and when its last key arrived.
@@ -103,6 +119,8 @@ impl App {
             status: None,
             menu: None,
             bookmarks,
+            devices: Vec::new(),
+            pending_unmount: None,
             should_quit: false,
             matcher: SkimMatcherV2::default(),
             jump: String::new(),
@@ -235,17 +253,34 @@ impl App {
         } else {
             Action::Bookmark
         };
-        vec![Action::Find, bookmark, Action::Quit]
+        vec![Action::Find, Action::Devices, bookmark, Action::Quit]
     }
 
     pub fn bookmarks(&self) -> &[PathBuf] {
         self.bookmarks.paths()
     }
 
+    pub fn devices(&self) -> &[Device] {
+        &self.devices
+    }
+
     fn open_menu(&mut self, kind: MenuKind) {
         if kind == MenuKind::Bookmarks && self.bookmarks.paths().is_empty() {
             self.status = Some("no bookmarks".to_string());
             return;
+        }
+        if kind == MenuKind::Devices {
+            match devices::list() {
+                Ok(list) if list.is_empty() => {
+                    self.status = Some("no removable devices".to_string());
+                    return;
+                }
+                Ok(list) => self.devices = list,
+                Err(err) => {
+                    self.status = Some(format!("failed to list devices: {err}"));
+                    return;
+                }
+            }
         }
         self.menu = Some(Menu {
             kind,
@@ -261,6 +296,7 @@ impl App {
     fn run_action(&mut self, action: Action) {
         match action {
             Action::Find => self.open_search(),
+            Action::Devices => self.open_menu(MenuKind::Devices),
             Action::Bookmark => {
                 let result = self.bookmarks.add(self.cwd.clone());
                 self.report_bookmark_save(result, "bookmarked");
@@ -280,6 +316,35 @@ impl App {
         });
     }
 
+    /// Mount `device`, or ask for confirmation before unmounting it.
+    fn toggle_mount(&mut self, device: Device) {
+        if device.is_mounted() {
+            self.pending_unmount = Some(device);
+            self.open_menu(MenuKind::ConfirmUnmount);
+            return;
+        }
+        self.status = Some(match devices::mount(&device) {
+            Ok(message) => message,
+            Err(err) => format!("failed to mount {}: {err}", device.name()),
+        });
+    }
+
+    fn unmount(&mut self, device: Device) {
+        match devices::unmount(&device) {
+            Ok(message) => {
+                // Leave the folder that just disappeared.
+                if let Some(mountpoint) = &device.mountpoint
+                    && self.cwd.starts_with(mountpoint)
+                {
+                    let home = env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+                    self.change_dir(home, None);
+                }
+                self.status = Some(message);
+            }
+            Err(err) => self.status = Some(format!("failed to unmount {}: {err}", device.name())),
+        }
+    }
+
     fn handle_menu_key(&mut self, key: KeyEvent) {
         let Some(kind) = self.menu.as_ref().map(|m| m.kind) else {
             return;
@@ -287,12 +352,17 @@ impl App {
         let len = match kind {
             MenuKind::Actions => self.actions().len(),
             MenuKind::Bookmarks => self.bookmarks.paths().len(),
+            MenuKind::Devices => self.devices.len(),
+            MenuKind::ConfirmUnmount => CONFIRM_CHOICES.len(),
         };
         let Some(menu) = self.menu.as_mut() else {
             return;
         };
         match key.code {
-            KeyCode::Esc => self.menu = None,
+            KeyCode::Esc => {
+                self.menu = None;
+                self.pending_unmount = None;
+            }
             KeyCode::Up => menu.state.select_previous(),
             KeyCode::Down => menu.state.select_next(),
             KeyCode::Enter => {
@@ -303,6 +373,14 @@ impl App {
                     MenuKind::Bookmarks => {
                         let path = self.bookmarks.paths()[index].clone();
                         self.change_dir(path, None);
+                    }
+                    MenuKind::Devices => self.toggle_mount(self.devices[index].clone()),
+                    MenuKind::ConfirmUnmount => {
+                        if let Some(device) = self.pending_unmount.take()
+                            && CONFIRM_CHOICES[index] == "Yes"
+                        {
+                            self.unmount(device);
+                        }
                     }
                 }
             }
@@ -364,6 +442,9 @@ impl App {
             KeyCode::Esc => self.should_quit = true,
             KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_menu(MenuKind::Bookmarks)
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_menu(MenuKind::Devices)
             }
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),

@@ -8,10 +8,10 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Cell, Clear, List, ListState, Paragraph, Row, Table},
+    widgets::{Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table},
 };
 
-use crate::app::{App, MenuKind};
+use crate::app::{App, CONFIRM_CHOICES, MenuKind};
 
 /// Total width of the actions menu, borders included.
 const ACTIONS_MENU_WIDTH: u16 = 60;
@@ -56,7 +56,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         (None, Some(status)) => Line::from(status.as_str()),
         (None, None) => Line::from(Span::styled(
-            "enter: open  backspace: up  .: hidden  /: actions  ctrl+b: bookmarks  esc: quit",
+            "enter: open  backspace: up  .: hidden  /: actions  ctrl+b: bookmarks  ctrl+d: devices  esc: quit",
             Style::new().add_modifier(Modifier::DIM),
         )),
     };
@@ -65,27 +65,76 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let Some(kind) = app.menu.as_ref().map(|m| m.kind) else {
         return;
     };
-    let (title, items, width) = match kind {
+    let selected = app.menu.as_ref().and_then(|m| m.state.selected());
+    let (title, items, width): (String, Vec<ListItem>, u16) = match kind {
         MenuKind::Actions => {
-            let items: Vec<String> = app
+            let items = app
                 .actions()
                 .into_iter()
-                .map(|a| format!(" {}", a.label()))
+                .map(|a| ListItem::new(format!(" {}", a.label())))
                 .collect();
-            (" Actions ", items, ACTIONS_MENU_WIDTH)
+            (" Actions ".to_string(), items, ACTIONS_MENU_WIDTH)
         }
         MenuKind::Bookmarks => {
-            let items: Vec<String> = app
+            let labels: Vec<String> = app
                 .bookmarks()
                 .iter()
                 .map(|p| format!(" {} ", tilde(p)))
                 .collect();
-            let longest = items.iter().map(|i| i.chars().count()).max().unwrap_or(0) as u16;
-            (" Bookmarks ", items, (longest + 2).max(ACTIONS_MENU_WIDTH))
+            let longest = labels.iter().map(|i| i.chars().count()).max().unwrap_or(0) as u16;
+            let items = labels.into_iter().map(ListItem::new).collect();
+            (" Bookmarks ".to_string(), items, (longest + 2).max(ACTIONS_MENU_WIDTH))
+        }
+        MenuKind::Devices => {
+            let rows: Vec<(String, &str)> = app
+                .devices()
+                .iter()
+                .map(|d| {
+                    let name = match d.label {
+                        Some(_) => format!(" {}  {}", d.name(), d.path),
+                        None => format!(" {}", d.name()),
+                    };
+                    (name, d.size.as_str())
+                })
+                .collect();
+            // Name, a gap of at least two columns, size, trailing space.
+            let longest = rows
+                .iter()
+                .map(|(name, size)| name.chars().count() + 2 + size.chars().count() + 1)
+                .max()
+                .unwrap_or(0) as u16;
+            let width = (longest + 2).max(ACTIONS_MENU_WIDTH);
+            let inner = width.min(body.width).saturating_sub(2) as usize;
+            let items = rows
+                .into_iter()
+                .zip(app.devices())
+                .enumerate()
+                .map(|(i, ((name, size), device))| {
+                    let gap = inner
+                        .saturating_sub(name.chars().count() + size.chars().count() + 1)
+                        .max(2);
+                    let label = format!("{name}{}{size} ", " ".repeat(gap));
+                    // Selected items keep default colours so the inverted highlight is consistent.
+                    if device.is_mounted() || selected == Some(i) {
+                        ListItem::new(label)
+                    } else {
+                        ListItem::new(label).style(Style::new().add_modifier(Modifier::DIM))
+                    }
+                })
+                .collect();
+            (" Devices ".to_string(), items, width)
+        }
+        MenuKind::ConfirmUnmount => {
+            let name = app.pending_unmount.as_ref().map(|d| d.name()).unwrap_or_default();
+            let items = CONFIRM_CHOICES
+                .iter()
+                .map(|c| ListItem::new(format!(" {c}")))
+                .collect();
+            (format!(" Unmount {name}? "), items, ACTIONS_MENU_WIDTH)
         }
     };
     if let Some(menu) = app.menu.as_mut() {
-        draw_menu(frame, body, title, items, width, &mut menu.state);
+        draw_menu(frame, body, &title, items, width, &mut menu.state);
     }
 }
 
@@ -94,7 +143,7 @@ fn draw_menu(
     frame: &mut Frame,
     area: Rect,
     title: &str,
-    items: Vec<String>,
+    items: Vec<ListItem>,
     width: u16,
     state: &mut ListState,
 ) {
