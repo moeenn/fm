@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     env, fs, io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -7,6 +8,7 @@ use std::{
 use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    style::Color,
     widgets::{ListState, TableState},
 };
 
@@ -14,6 +16,8 @@ use crate::{
     bookmarks::Bookmarks,
     config::Config,
     devices::{self, Device},
+    ops,
+    trash::{self, TrashItem},
 };
 
 /// Keystrokes closer together than this extend the jump-to prefix.
@@ -21,8 +25,14 @@ const JUMP_TIMEOUT: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone, Copy)]
 pub enum Action {
+    Paste,
+    Cut,
+    Copy,
+    Delete,
+    Duplicate,
     Find,
     Devices,
+    Trash,
     Bookmark,
     RemoveBookmark,
     Quit,
@@ -31,8 +41,14 @@ pub enum Action {
 impl Action {
     pub fn label(self) -> &'static str {
         match self {
+            Action::Paste => "Paste",
+            Action::Cut => "Cut",
+            Action::Copy => "Copy",
+            Action::Delete => "Delete",
+            Action::Duplicate => "Duplicate",
             Action::Find => "Find",
             Action::Devices => "Devices",
+            Action::Trash => "Trash",
             Action::Bookmark => "Add Bookmark",
             Action::RemoveBookmark => "Remove bookmark",
             Action::Quit => "Quit",
@@ -47,14 +63,36 @@ pub enum MenuKind {
     Devices,
     /// Yes/No prompt before unmounting `App::pending_unmount`.
     ConfirmUnmount,
+    /// Yes/No prompt before trashing `App::pending_delete`.
+    ConfirmDelete,
+    Trash,
+    /// What to do with `App::pending_trash`.
+    TrashItem,
 }
 
-/// Entries of the unmount confirmation menu; the first is selected by default.
+/// Entries of the confirmation menus; the first is selected by default.
 pub const CONFIRM_CHOICES: [&str; 2] = ["No", "Yes"];
+
+/// Entries of the `TrashItem` menu.
+pub const TRASH_ITEM_CHOICES: [&str; 2] = ["Restore", "Delete permanently"];
 
 pub struct Menu {
     pub kind: MenuKind,
     pub state: ListState,
+}
+
+/// Entries cut or copied, waiting to be pasted.
+pub struct Clipboard {
+    pub paths: Vec<PathBuf>,
+    /// Folder the entries were taken from; pasting is not offered there.
+    pub source: PathBuf,
+    pub cut: bool,
+}
+
+/// The new-name prompt of the duplicate action.
+pub struct DuplicatePrompt {
+    pub source: PathBuf,
+    pub name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +135,18 @@ pub struct App {
     devices: Vec<Device>,
     /// Device awaiting confirmation in the `ConfirmUnmount` menu.
     pub pending_unmount: Option<Device>,
+    /// Entries awaiting confirmation in the `ConfirmDelete` menu.
+    pub pending_delete: Vec<PathBuf>,
+    /// Trash contents, as listed when the trash menu was last opened.
+    trash: Vec<TrashItem>,
+    /// Trash item awaiting a choice in the `TrashItem` menu.
+    pub pending_trash: Option<TrashItem>,
+    /// Entries of the current folder marked with space.
+    marked: HashSet<PathBuf>,
+    pub highlight_color: Color,
+    clipboard: Option<Clipboard>,
+    /// `Some` while the duplicate prompt is open.
+    pub duplicate: Option<DuplicatePrompt>,
     pub should_quit: bool,
     matcher: SkimMatcherV2,
     /// Prefix typed so far for jump-to, and when its last key arrived.
@@ -121,6 +171,13 @@ impl App {
             bookmarks,
             devices: Vec::new(),
             pending_unmount: None,
+            pending_delete: Vec::new(),
+            trash: Vec::new(),
+            pending_trash: None,
+            marked: HashSet::new(),
+            highlight_color: config.highlight_color,
+            clipboard: None,
+            duplicate: None,
             should_quit: false,
             matcher: SkimMatcherV2::default(),
             jump: String::new(),
@@ -141,12 +198,40 @@ impl App {
         self.state.selected().map(|i| self.entry(i))
     }
 
+    pub fn is_marked(&self, entry: &Entry) -> bool {
+        self.marked.contains(&entry.path)
+    }
+
+    fn toggle_mark(&mut self) {
+        let Some(path) = self.selected().map(|e| e.path.clone()) else {
+            return;
+        };
+        if !self.marked.remove(&path) {
+            self.marked.insert(path);
+        }
+    }
+
+    /// Entries the file actions apply to: the visible marked entries, or the
+    /// selected entry when nothing is marked.
+    fn targets(&self) -> Vec<&Entry> {
+        let marked: Vec<&Entry> = (0..self.visible.len())
+            .map(|i| self.entry(i))
+            .filter(|e| self.is_marked(e))
+            .collect();
+        if marked.is_empty() {
+            self.selected().into_iter().collect()
+        } else {
+            marked
+        }
+    }
+
     /// Navigate to `dir`, optionally pre-selecting the entry named `select`.
     fn change_dir(&mut self, dir: PathBuf, select: Option<&str>) {
         match read_entries(&dir) {
             Ok(entries) => {
                 self.cwd = dir;
                 self.entries = entries;
+                self.marked.clear();
                 self.search = None;
                 self.refresh_visible(select);
             }
@@ -166,9 +251,7 @@ impl App {
         self.visible = match self.search.as_deref() {
             Some(query) if !query.is_empty() => {
                 let mut scored: Vec<(i64, usize)> = candidates
-                    .filter_map(|(i, e)| {
-                        self.matcher.fuzzy_match(&e.name, query).map(|s| (s, i))
-                    })
+                    .filter_map(|(i, e)| self.matcher.fuzzy_match(&e.name, query).map(|s| (s, i)))
                     .collect();
                 scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
                 scored.into_iter().map(|(_, i)| i).collect()
@@ -182,7 +265,11 @@ impl App {
                     .iter()
                     .position(|&i| self.entries[i].name == name)
             })
-            .or(if self.visible.is_empty() { None } else { Some(0) });
+            .or(if self.visible.is_empty() {
+                None
+            } else {
+                Some(0)
+            });
         self.state.select(index);
     }
 
@@ -245,15 +332,38 @@ impl App {
         }
     }
 
-    /// Entries of the actions menu, which depend on whether the current
-    /// folder is already bookmarked.
+    /// Entries of the actions menu, which depend on the clipboard, on how
+    /// many entries are targeted and on whether the current folder is
+    /// already bookmarked.
     pub fn actions(&self) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if self
+            .clipboard
+            .as_ref()
+            .is_some_and(|c| c.source != self.cwd)
+        {
+            actions.push(Action::Paste);
+        }
+        let targets = self.targets().len();
+        if targets > 0 {
+            actions.extend([Action::Cut, Action::Copy, Action::Delete]);
+        }
+        if targets == 1 {
+            actions.push(Action::Duplicate);
+        }
         let bookmark = if self.bookmarks.contains(&self.cwd) {
             Action::RemoveBookmark
         } else {
             Action::Bookmark
         };
-        vec![Action::Find, Action::Devices, bookmark, Action::Quit]
+        actions.extend([
+            Action::Find,
+            Action::Devices,
+            Action::Trash,
+            bookmark,
+            Action::Quit,
+        ]);
+        actions
     }
 
     pub fn bookmarks(&self) -> &[PathBuf] {
@@ -262,6 +372,10 @@ impl App {
 
     pub fn devices(&self) -> &[Device] {
         &self.devices
+    }
+
+    pub fn trash(&self) -> &[TrashItem] {
+        &self.trash
     }
 
     fn open_menu(&mut self, kind: MenuKind) {
@@ -282,6 +396,19 @@ impl App {
                 }
             }
         }
+        if kind == MenuKind::Trash {
+            match trash::list() {
+                Ok(list) if list.is_empty() => {
+                    self.status = Some("trash is empty".to_string());
+                    return;
+                }
+                Ok(list) => self.trash = list,
+                Err(err) => {
+                    self.status = Some(format!("failed to list trash: {err}"));
+                    return;
+                }
+            }
+        }
         self.menu = Some(Menu {
             kind,
             state: ListState::default().with_selected(Some(0)),
@@ -295,8 +422,37 @@ impl App {
 
     fn run_action(&mut self, action: Action) {
         match action {
+            Action::Paste => self.paste(),
+            Action::Cut | Action::Copy => {
+                let cut = matches!(action, Action::Cut);
+                let paths: Vec<PathBuf> = self.targets().iter().map(|e| e.path.clone()).collect();
+                self.status = Some(format!(
+                    "{} {}",
+                    if cut { "cut" } else { "copied" },
+                    count(paths.len())
+                ));
+                self.clipboard = Some(Clipboard {
+                    paths,
+                    source: self.cwd.clone(),
+                    cut,
+                });
+                self.marked.clear();
+            }
+            Action::Delete => {
+                self.pending_delete = self.targets().iter().map(|e| e.path.clone()).collect();
+                self.open_menu(MenuKind::ConfirmDelete);
+            }
+            Action::Duplicate => {
+                if let Some(entry) = self.targets().first() {
+                    self.duplicate = Some(DuplicatePrompt {
+                        source: entry.path.clone(),
+                        name: ops::duplicate_name(&entry.name, entry.path.is_dir()),
+                    });
+                }
+            }
             Action::Find => self.open_search(),
             Action::Devices => self.open_menu(MenuKind::Devices),
+            Action::Trash => self.open_menu(MenuKind::Trash),
             Action::Bookmark => {
                 let result = self.bookmarks.add(self.cwd.clone());
                 self.report_bookmark_save(result, "bookmarked");
@@ -306,6 +462,116 @@ impl App {
                 self.report_bookmark_save(result, "removed bookmark");
             }
             Action::Quit => self.should_quit = true,
+        }
+    }
+
+    /// Re-read the current folder, selecting `select` or else keeping the
+    /// current selection.
+    fn reload(&mut self, select: Option<&str>) {
+        let current = self.selected().map(|e| e.name.clone());
+        self.change_dir(self.cwd.clone(), select.or(current.as_deref()));
+    }
+
+    fn paste(&mut self) {
+        let Some(clipboard) = self.clipboard.take() else {
+            return;
+        };
+        let mut done = 0;
+        let mut failed = Vec::new();
+        let mut last = None;
+        for path in &clipboard.paths {
+            match ops::paste(path, &self.cwd, clipboard.cut) {
+                Ok(dst) => {
+                    done += 1;
+                    last = dst.file_name().map(|n| n.to_string_lossy().into_owned());
+                }
+                Err(err) => failed.push(format!("{}: {err}", path.display())),
+            }
+        }
+        // A cut can only be pasted once; a copy stays available.
+        if !clipboard.cut {
+            self.clipboard = Some(clipboard);
+        }
+        self.reload(last.as_deref());
+        self.status = Some(match failed.first() {
+            None => format!("pasted {}", count(done)),
+            Some(err) => format!("pasted {}, {} failed: {err}", count(done), failed.len()),
+        });
+    }
+
+    fn delete(&mut self, paths: Vec<PathBuf>) {
+        let mut done = 0;
+        let mut failed = Vec::new();
+        for path in &paths {
+            match trash::trash(path) {
+                Ok(()) => done += 1,
+                Err(err) => failed.push(format!("{}: {err}", path.display())),
+            }
+        }
+        self.reload(None);
+        self.status = Some(match failed.first() {
+            None => format!("moved {} to trash", count(done)),
+            Some(err) => format!(
+                "moved {} to trash, {} failed: {err}",
+                count(done),
+                failed.len()
+            ),
+        });
+    }
+
+    /// Restore or permanently delete `item`, then return to the trash menu.
+    fn handle_trash_item(&mut self, item: TrashItem, choice: &str) {
+        let name = item.display_name();
+        let restore = choice == "Restore";
+        let result = if restore {
+            trash::restore(&item)
+        } else {
+            trash::purge(&item)
+        };
+        self.reload(None);
+        self.open_menu(MenuKind::Trash);
+        self.status = Some(match result {
+            Ok(()) if restore => format!("restored {}", item.original.display()),
+            Ok(()) => format!("permanently deleted {name}"),
+            Err(err) => format!("failed to {} {name}: {err}", choice.to_lowercase()),
+        });
+    }
+
+    fn handle_duplicate_key(&mut self, key: KeyEvent) {
+        let Some(prompt) = self.duplicate.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => self.duplicate = None,
+            KeyCode::Backspace => {
+                prompt.name.pop();
+            }
+            KeyCode::Char(c) => prompt.name.push(c),
+            KeyCode::Enter => {
+                let name = prompt.name.trim().to_string();
+                if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                    self.status = Some(format!("invalid name: {name:?}"));
+                    return;
+                }
+                let dst = self.cwd.join(&name);
+                if fs::symlink_metadata(&dst).is_ok() {
+                    self.status = Some(format!("{name} already exists"));
+                    return;
+                }
+                let source = prompt.source.clone();
+                self.duplicate = None;
+                match ops::copy(&source, &dst) {
+                    Ok(()) => {
+                        self.reload(Some(&name));
+                        self.status = Some(format!("duplicated as {name}"));
+                    }
+                    Err(err) => {
+                        self.reload(None);
+                        self.status = Some(format!("failed to duplicate: {err}"));
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -353,7 +619,9 @@ impl App {
             MenuKind::Actions => self.actions().len(),
             MenuKind::Bookmarks => self.bookmarks.paths().len(),
             MenuKind::Devices => self.devices.len(),
-            MenuKind::ConfirmUnmount => CONFIRM_CHOICES.len(),
+            MenuKind::ConfirmUnmount | MenuKind::ConfirmDelete => CONFIRM_CHOICES.len(),
+            MenuKind::Trash => self.trash.len(),
+            MenuKind::TrashItem => TRASH_ITEM_CHOICES.len(),
         };
         let Some(menu) = self.menu.as_mut() else {
             return;
@@ -362,6 +630,11 @@ impl App {
             KeyCode::Esc => {
                 self.menu = None;
                 self.pending_unmount = None;
+                self.pending_delete.clear();
+                // Backing out of an item's options returns to the trash list.
+                if self.pending_trash.take().is_some() {
+                    self.open_menu(MenuKind::Trash);
+                }
             }
             KeyCode::Up => menu.state.select_previous(),
             KeyCode::Down => menu.state.select_next(),
@@ -380,6 +653,21 @@ impl App {
                             && CONFIRM_CHOICES[index] == "Yes"
                         {
                             self.unmount(device);
+                        }
+                    }
+                    MenuKind::ConfirmDelete => {
+                        let paths = std::mem::take(&mut self.pending_delete);
+                        if CONFIRM_CHOICES[index] == "Yes" {
+                            self.delete(paths);
+                        }
+                    }
+                    MenuKind::Trash => {
+                        self.pending_trash = Some(self.trash[index].clone());
+                        self.open_menu(MenuKind::TrashItem);
+                    }
+                    MenuKind::TrashItem => {
+                        if let Some(item) = self.pending_trash.take() {
+                            self.handle_trash_item(item, TRASH_ITEM_CHOICES[index]);
                         }
                     }
                 }
@@ -405,6 +693,11 @@ impl App {
             return;
         }
         self.status = None;
+
+        if self.duplicate.is_some() {
+            self.handle_duplicate_key(key);
+            return;
+        }
 
         if self.menu.is_some() {
             self.handle_menu_key(key);
@@ -455,6 +748,11 @@ impl App {
             KeyCode::Enter | KeyCode::Right => self.activate_selected(),
             KeyCode::Backspace | KeyCode::Left => self.go_parent(),
             KeyCode::Char(c) if is_jump_key(c, key.modifiers) => self.jump_to(c),
+            KeyCode::Char(' ') => {
+                self.toggle_mark();
+                self.move_selection(1);
+            }
+            KeyCode::Delete if !self.targets().is_empty() => self.run_action(Action::Delete),
             KeyCode::Char('.') => {
                 self.show_hidden = !self.show_hidden;
                 let current = self.selected().map(|e| e.name.clone());
@@ -469,6 +767,11 @@ impl App {
 /// Whether `c` should extend the jump-to prefix rather than act as a shortcut.
 fn is_jump_key(c: char, modifiers: KeyModifiers) -> bool {
     c.is_alphanumeric() && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// `1 item`, `3 items`.
+fn count(n: usize) -> String {
+    format!("{n} item{}", if n == 1 { "" } else { "s" })
 }
 
 /// The name a bookmark is matched by: its folder name, or the whole path for `/`.

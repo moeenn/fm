@@ -1,12 +1,26 @@
 use std::{env, fs, io, path::PathBuf};
 
-use serde::Deserialize;
+use ratatui::style::Color;
+use serde::{Deserialize, Deserializer, de};
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Show dotfiles on startup.
     pub show_hidden: bool,
+    /// Colour of entries marked with space: `colorN` for terminal palette
+    /// entry N, or a name / `#rrggbb` value as understood by ratatui.
+    #[serde(deserialize_with = "deserialize_color")]
+    pub highlight_color: Color,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            show_hidden: false,
+            highlight_color: Color::Indexed(5),
+        }
+    }
 }
 
 impl Config {
@@ -28,6 +42,18 @@ impl Config {
                 Some(format!("{}: {}", path.display(), err.message())),
             ),
         }
+    }
+}
+
+fn deserialize_color<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Color, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    parse_color(&text).ok_or_else(|| de::Error::custom(format!("invalid colour `{text}`")))
+}
+
+fn parse_color(text: &str) -> Option<Color> {
+    match text.strip_prefix("color") {
+        Some(index) => index.parse().ok().map(Color::Indexed),
+        None => text.parse().ok(),
     }
 }
 

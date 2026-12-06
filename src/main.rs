@@ -2,6 +2,8 @@ mod app;
 mod bookmarks;
 mod config;
 mod devices;
+mod ops;
+mod trash;
 mod ui;
 
 use std::io;

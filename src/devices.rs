@@ -59,8 +59,8 @@ pub fn list() -> io::Result<Vec<Device>> {
             let kind = field("TYPE")?;
             let fstype = field("FSTYPE")?;
             let mountpoint = field("MOUNTPOINT").map(PathBuf::from);
-            let removable = field("RM").as_deref() == Some("1")
-                || field("HOTPLUG").as_deref() == Some("1");
+            let removable =
+                field("RM").as_deref() == Some("1") || field("HOTPLUG").as_deref() == Some("1");
             // Partitions of fixed disks count unless the system itself uses them.
             let data_partition = kind == "part"
                 && !VIRTUAL_PREFIXES.iter().any(|p| path.starts_with(p))
@@ -94,7 +94,12 @@ pub fn unmount(device: &Device) -> io::Result<String> {
 
 fn udisksctl(verb: &str, device: &Device) -> io::Result<String> {
     let output = Command::new("udisksctl")
-        .args([verb, "--no-user-interaction", "--block-device", &device.path])
+        .args([
+            verb,
+            "--no-user-interaction",
+            "--block-device",
+            &device.path,
+        ])
         .output()?;
     if !output.status.success() {
         return Err(command_error("udisksctl", &output.stderr));
@@ -104,7 +109,10 @@ fn udisksctl(verb: &str, device: &Device) -> io::Result<String> {
 
 fn command_error(program: &str, stderr: &[u8]) -> io::Error {
     let message = String::from_utf8_lossy(stderr);
-    let first = message.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed");
+    let first = message
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("failed");
     io::Error::other(format!("{program}: {}", first.trim()))
 }
 

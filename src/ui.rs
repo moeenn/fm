@@ -11,7 +11,7 @@ use ratatui::{
     widgets::{Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table},
 };
 
-use crate::app::{App, CONFIRM_CHOICES, MenuKind};
+use crate::app::{App, CONFIRM_CHOICES, MenuKind, TRASH_ITEM_CHOICES};
 
 /// Total width of the actions menu, borders included.
 const ACTIONS_MENU_WIDTH: u16 = 60;
@@ -37,8 +37,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             Cell::from(format!(" {}", entry.display_name())),
             Cell::from(Line::from(format!("{size} ")).right_aligned()),
         ]);
+        // Marked rows keep their colour when selected, so the inverted highlight shows it.
+        if app.is_marked(entry) {
+            row.style(
+                Style::new()
+                    .fg(app.highlight_color)
+                    .add_modifier(Modifier::BOLD),
+            )
         // Selected rows keep default colours so the inverted highlight is consistent.
-        if entry.is_hidden() && selected != Some(i) {
+        } else if entry.is_hidden() && selected != Some(i) {
             row.style(Style::new().add_modifier(Modifier::DIM))
         } else {
             row
@@ -56,11 +63,27 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         (None, Some(status)) => Line::from(status.as_str()),
         (None, None) => Line::from(Span::styled(
-            "enter: open  backspace: up  .: hidden  /: actions  ctrl+b: bookmarks  ctrl+d: devices  esc: quit",
+            "space: mark  .: hidden  /: actions  ctrl+b: bookmarks  ctrl+d: devices  esc: quit",
             Style::new().add_modifier(Modifier::DIM),
         )),
     };
     frame.render_widget(Paragraph::new(footer_line), footer);
+
+    if let Some(prompt) = &app.duplicate {
+        let popup = body.centered(
+            Constraint::Length(ACTIONS_MENU_WIDTH.min(body.width)),
+            Constraint::Length(3),
+        );
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(format!(" {}", prompt.name))
+                .block(Block::bordered().title(" Duplicate as ")),
+            popup,
+        );
+        let cursor = popup.x + 2 + prompt.name.chars().count() as u16;
+        frame.set_cursor_position((cursor.min(popup.right().saturating_sub(2)), popup.y + 1));
+        return;
+    }
 
     let Some(kind) = app.menu.as_ref().map(|m| m.kind) else {
         return;
@@ -83,7 +106,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .collect();
             let longest = labels.iter().map(|i| i.chars().count()).max().unwrap_or(0) as u16;
             let items = labels.into_iter().map(ListItem::new).collect();
-            (" Bookmarks ".to_string(), items, (longest + 2).max(ACTIONS_MENU_WIDTH))
+            (
+                " Bookmarks ".to_string(),
+                items,
+                (longest + 2).max(ACTIONS_MENU_WIDTH),
+            )
         }
         MenuKind::Devices => {
             let rows: Vec<(String, &str)> = app
@@ -125,12 +152,56 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             (" Devices ".to_string(), items, width)
         }
         MenuKind::ConfirmUnmount => {
-            let name = app.pending_unmount.as_ref().map(|d| d.name()).unwrap_or_default();
+            let name = app
+                .pending_unmount
+                .as_ref()
+                .map(|d| d.name())
+                .unwrap_or_default();
             let items = CONFIRM_CHOICES
                 .iter()
                 .map(|c| ListItem::new(format!(" {c}")))
                 .collect();
             (format!(" Unmount {name}? "), items, ACTIONS_MENU_WIDTH)
+        }
+        MenuKind::ConfirmDelete => {
+            let what = match app.pending_delete.as_slice() {
+                [path] => path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                paths => format!("{} items", paths.len()),
+            };
+            let items = CONFIRM_CHOICES
+                .iter()
+                .map(|c| ListItem::new(format!(" {c}")))
+                .collect();
+            (format!(" Move {what} to trash? "), items, ACTIONS_MENU_WIDTH)
+        }
+        MenuKind::Trash => {
+            let labels: Vec<String> = app
+                .trash()
+                .iter()
+                .map(|t| format!(" {} ", t.display_name()))
+                .collect();
+            let longest = labels.iter().map(|i| i.chars().count()).max().unwrap_or(0) as u16;
+            let items = labels.into_iter().map(ListItem::new).collect();
+            (
+                " Trash ".to_string(),
+                items,
+                (longest + 2).max(ACTIONS_MENU_WIDTH),
+            )
+        }
+        MenuKind::TrashItem => {
+            let name = app
+                .pending_trash
+                .as_ref()
+                .map(|t| t.display_name())
+                .unwrap_or_default();
+            let items = TRASH_ITEM_CHOICES
+                .iter()
+                .map(|c| ListItem::new(format!(" {c}")))
+                .collect();
+            (format!(" {name} "), items, ACTIONS_MENU_WIDTH)
         }
     };
     if let Some(menu) = app.menu.as_mut() {
