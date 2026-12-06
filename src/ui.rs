@@ -69,18 +69,23 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     };
     frame.render_widget(Paragraph::new(footer_line), footer);
 
-    if let Some(prompt) = &app.duplicate {
+    if let Some(prompt) = &app.name_prompt {
         let popup = body.centered(
             Constraint::Length(ACTIONS_MENU_WIDTH.min(body.width)),
             Constraint::Length(3),
         );
         frame.render_widget(Clear, popup);
         frame.render_widget(
-            Paragraph::new(format!(" {}", prompt.name))
-                .block(Block::bordered().title(" Duplicate as ")),
+            Paragraph::new(format!(" {}", prompt.name)).block(Block::bordered().title(
+                if prompt.rename {
+                    " Rename to "
+                } else {
+                    " Duplicate as "
+                },
+            )),
             popup,
         );
-        let cursor = popup.x + 2 + prompt.name.chars().count() as u16;
+        let cursor = popup.x + 2 + prompt.cursor as u16;
         frame.set_cursor_position((cursor.min(popup.right().saturating_sub(2)), popup.y + 1));
         return;
     }
@@ -175,7 +180,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .iter()
                 .map(|c| ListItem::new(format!(" {c}")))
                 .collect();
-            (format!(" Move {what} to trash? "), items, ACTIONS_MENU_WIDTH)
+            (
+                format!(" Move {what} to trash? "),
+                items,
+                ACTIONS_MENU_WIDTH,
+            )
         }
         MenuKind::Trash => {
             let labels: Vec<String> = app

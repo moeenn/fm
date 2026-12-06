@@ -30,6 +30,7 @@ pub enum Action {
     Copy,
     Delete,
     Duplicate,
+    Rename,
     Find,
     Devices,
     Trash,
@@ -46,6 +47,7 @@ impl Action {
             Action::Copy => "Copy",
             Action::Delete => "Delete",
             Action::Duplicate => "Duplicate",
+            Action::Rename => "Rename",
             Action::Find => "Find",
             Action::Devices => "Devices",
             Action::Trash => "Trash",
@@ -89,10 +91,34 @@ pub struct Clipboard {
     pub cut: bool,
 }
 
-/// The new-name prompt of the duplicate action.
-pub struct DuplicatePrompt {
+/// The new-name prompt of the duplicate and rename actions.
+pub struct NamePrompt {
     pub source: PathBuf,
     pub name: String,
+    /// Rename `source` instead of duplicating it.
+    pub rename: bool,
+    /// Cursor position in `name`, in characters.
+    pub cursor: usize,
+}
+
+impl NamePrompt {
+    fn new(source: PathBuf, name: String, rename: bool) -> Self {
+        let cursor = name.chars().count();
+        NamePrompt {
+            source,
+            name,
+            rename,
+            cursor,
+        }
+    }
+
+    /// Byte offset in `name` of the character at `cursor`.
+    fn byte_index(&self) -> usize {
+        self.name
+            .char_indices()
+            .nth(self.cursor)
+            .map_or(self.name.len(), |(i, _)| i)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -145,8 +171,8 @@ pub struct App {
     marked: HashSet<PathBuf>,
     pub highlight_color: Color,
     clipboard: Option<Clipboard>,
-    /// `Some` while the duplicate prompt is open.
-    pub duplicate: Option<DuplicatePrompt>,
+    /// `Some` while the duplicate or rename prompt is open.
+    pub name_prompt: Option<NamePrompt>,
     pub should_quit: bool,
     matcher: SkimMatcherV2,
     /// Prefix typed so far for jump-to, and when its last key arrived.
@@ -177,7 +203,7 @@ impl App {
             marked: HashSet::new(),
             highlight_color: config.highlight_color,
             clipboard: None,
-            duplicate: None,
+            name_prompt: None,
             should_quit: false,
             matcher: SkimMatcherV2::default(),
             jump: String::new(),
@@ -351,6 +377,9 @@ impl App {
         if targets == 1 {
             actions.push(Action::Duplicate);
         }
+        if targets == 1 && self.marked.is_empty() {
+            actions.push(Action::Rename);
+        }
         let bookmark = if self.bookmarks.contains(&self.cwd) {
             Action::RemoveBookmark
         } else {
@@ -444,10 +473,20 @@ impl App {
             }
             Action::Duplicate => {
                 if let Some(entry) = self.targets().first() {
-                    self.duplicate = Some(DuplicatePrompt {
-                        source: entry.path.clone(),
-                        name: ops::duplicate_name(&entry.name, entry.path.is_dir()),
-                    });
+                    self.name_prompt = Some(NamePrompt::new(
+                        entry.path.clone(),
+                        ops::duplicate_name(&entry.name, entry.path.is_dir()),
+                        false,
+                    ));
+                }
+            }
+            Action::Rename => {
+                if let Some(entry) = self.selected() {
+                    self.name_prompt = Some(NamePrompt::new(
+                        entry.path.clone(),
+                        entry.name.clone(),
+                        true,
+                    ));
                 }
             }
             Action::Find => self.open_search(),
@@ -537,16 +576,24 @@ impl App {
         });
     }
 
-    fn handle_duplicate_key(&mut self, key: KeyEvent) {
-        let Some(prompt) = self.duplicate.as_mut() else {
+    fn handle_name_prompt_key(&mut self, key: KeyEvent) {
+        let Some(prompt) = self.name_prompt.as_mut() else {
             return;
         };
         match key.code {
-            KeyCode::Esc => self.duplicate = None,
-            KeyCode::Backspace => {
-                prompt.name.pop();
+            KeyCode::Esc => self.name_prompt = None,
+            KeyCode::Left => prompt.cursor = prompt.cursor.saturating_sub(1),
+            KeyCode::Right => prompt.cursor = (prompt.cursor + 1).min(prompt.name.chars().count()),
+            KeyCode::Backspace if prompt.cursor > 0 => {
+                prompt.cursor -= 1;
+                let index = prompt.byte_index();
+                prompt.name.remove(index);
             }
-            KeyCode::Char(c) => prompt.name.push(c),
+            KeyCode::Char(c) => {
+                let index = prompt.byte_index();
+                prompt.name.insert(index, c);
+                prompt.cursor += 1;
+            }
             KeyCode::Enter => {
                 let name = prompt.name.trim().to_string();
                 if name.is_empty() || name == "." || name == ".." || name.contains('/') {
@@ -554,20 +601,32 @@ impl App {
                     return;
                 }
                 let dst = self.cwd.join(&name);
+                // Keeping the current name closes the rename prompt without changes.
+                if prompt.rename && dst == prompt.source {
+                    self.name_prompt = None;
+                    return;
+                }
                 if fs::symlink_metadata(&dst).is_ok() {
                     self.status = Some(format!("{name} already exists"));
                     return;
                 }
                 let source = prompt.source.clone();
-                self.duplicate = None;
-                match ops::copy(&source, &dst) {
+                let rename = prompt.rename;
+                self.name_prompt = None;
+                let (result, verb) = if rename {
+                    (ops::rename(&source, &dst), "renamed to")
+                } else {
+                    (ops::copy(&source, &dst), "duplicated as")
+                };
+                match result {
                     Ok(()) => {
                         self.reload(Some(&name));
-                        self.status = Some(format!("duplicated as {name}"));
+                        self.status = Some(format!("{verb} {name}"));
                     }
                     Err(err) => {
                         self.reload(None);
-                        self.status = Some(format!("failed to duplicate: {err}"));
+                        let action = if rename { "rename" } else { "duplicate" };
+                        self.status = Some(format!("failed to {action}: {err}"));
                     }
                 }
             }
@@ -694,8 +753,8 @@ impl App {
         }
         self.status = None;
 
-        if self.duplicate.is_some() {
-            self.handle_duplicate_key(key);
+        if self.name_prompt.is_some() {
+            self.handle_name_prompt_key(key);
             return;
         }
 
@@ -753,6 +812,7 @@ impl App {
                 self.move_selection(1);
             }
             KeyCode::Delete if !self.targets().is_empty() => self.run_action(Action::Delete),
+            KeyCode::F(2) if self.marked.is_empty() => self.run_action(Action::Rename),
             KeyCode::Char('.') => {
                 self.show_hidden = !self.show_hidden;
                 let current = self.selected().map(|e| e.name.clone());

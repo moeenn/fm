@@ -70,7 +70,11 @@ pub fn trash(path: &Path) -> io::Result<()> {
     // Claim a free id by creating its info file exclusively.
     let mut n = 1;
     let (id, info_path, mut info_file) = loop {
-        let id = if n == 1 { name.clone() } else { format!("{name}.{n}") };
+        let id = if n == 1 {
+            name.clone()
+        } else {
+            format!("{name}.{n}")
+        };
         n += 1;
         if fs::symlink_metadata(files.join(&id)).is_ok() {
             continue;
@@ -111,7 +115,11 @@ pub fn list() -> io::Result<Vec<TrashItem>> {
     let mut items: Vec<TrashItem> = entries
         .filter_map(Result::ok)
         .filter_map(|e| {
-            let id = e.file_name().to_str()?.strip_suffix(".trashinfo")?.to_string();
+            let id = e
+                .file_name()
+                .to_str()?
+                .strip_suffix(".trashinfo")?
+                .to_string();
             let text = fs::read_to_string(e.path()).ok()?;
             let mut original = None;
             let mut deleted_at = String::new();
