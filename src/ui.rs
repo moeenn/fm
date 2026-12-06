@@ -1,14 +1,20 @@
-use std::path::{Component, Path};
+use std::{
+    env,
+    path::{Component, Path},
+};
 
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Cell, Paragraph, Row, Table},
+    widgets::{Block, Cell, Clear, List, ListState, Paragraph, Row, Table},
 };
 
-use crate::app::App;
+use crate::app::{App, MenuKind};
+
+/// Total width of the actions menu, borders included.
+const ACTIONS_MENU_WIDTH: u16 = 60;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [header, body, footer] = Layout::vertical([
@@ -50,23 +56,86 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         (None, Some(status)) => Line::from(status.as_str()),
         (None, None) => Line::from(Span::styled(
-            "enter: open  backspace: up  .: hidden  /: search  q: quit",
+            "enter: open  backspace: up  .: hidden  /: actions  ctrl+b: bookmarks  esc: quit",
             Style::new().add_modifier(Modifier::DIM),
         )),
     };
     frame.render_widget(Paragraph::new(footer_line), footer);
+
+    let Some(kind) = app.menu.as_ref().map(|m| m.kind) else {
+        return;
+    };
+    let (title, items, width) = match kind {
+        MenuKind::Actions => {
+            let items: Vec<String> = app
+                .actions()
+                .into_iter()
+                .map(|a| format!(" {}", a.label()))
+                .collect();
+            (" Actions ", items, ACTIONS_MENU_WIDTH)
+        }
+        MenuKind::Bookmarks => {
+            let items: Vec<String> = app
+                .bookmarks()
+                .iter()
+                .map(|p| format!(" {} ", tilde(p)))
+                .collect();
+            let longest = items.iter().map(|i| i.chars().count()).max().unwrap_or(0) as u16;
+            (" Bookmarks ", items, (longest + 2).max(ACTIONS_MENU_WIDTH))
+        }
+    };
+    if let Some(menu) = app.menu.as_mut() {
+        draw_menu(frame, body, title, items, width, &mut menu.state);
+    }
 }
 
-/// Render a path as `/ • home • user`.
-fn breadcrumbs(path: &Path) -> String {
-    let parts: Vec<String> = path
+/// Render a menu as a bordered popup of `width` columns centred in `area`.
+fn draw_menu(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    items: Vec<String>,
+    width: u16,
+    state: &mut ListState,
+) {
+    let popup = area.centered(
+        Constraint::Length(width.min(area.width)),
+        Constraint::Length(items.len() as u16 + 2),
+    );
+    let list = List::new(items)
+        .block(Block::bordered().title(title))
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    frame.render_widget(Clear, popup);
+    frame.render_stateful_widget(list, popup, state);
+}
+
+/// Render a path with the home directory shortened to `~`.
+fn tilde(path: &Path) -> String {
+    match env::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// Render a path as `/ • home • user`, dimming everything but the last part.
+fn breadcrumbs(path: &Path) -> Line<'static> {
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let mut parts: Vec<String> = path
         .components()
         .map(|c| match c {
             Component::RootDir => "/".to_string(),
             other => other.as_os_str().to_string_lossy().into_owned(),
         })
         .collect();
-    parts.join(" • ")
+    let current = parts.pop().unwrap_or_default();
+    let mut spans: Vec<Span> = Vec::new();
+    for part in parts {
+        spans.push(Span::styled(part, dim));
+        spans.push(Span::styled(" • ", dim));
+    }
+    spans.push(Span::raw(current));
+    Line::from(spans)
 }
 
 /// Format a byte count using binary units, e.g. `512 B`, `1.5 KiB`.

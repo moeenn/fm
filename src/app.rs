@@ -1,13 +1,49 @@
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
-    widgets::TableState,
+    widgets::{ListState, TableState},
 };
+
+use crate::{bookmarks::Bookmarks, config::Config};
+
+/// Keystrokes closer together than this extend the jump-to prefix.
+const JUMP_TIMEOUT: Duration = Duration::from_millis(1000);
+
+#[derive(Debug, Clone, Copy)]
+pub enum Action {
+    Find,
+    Bookmark,
+    RemoveBookmark,
+    Quit,
+}
+
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::Find => "Find",
+            Action::Bookmark => "Add Bookmark",
+            Action::RemoveBookmark => "Remove bookmark",
+            Action::Quit => "Quit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKind {
+    Actions,
+    Bookmarks,
+}
+
+pub struct Menu {
+    pub kind: MenuKind,
+    pub state: ListState,
+}
 
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -42,25 +78,40 @@ pub struct App {
     /// `Some` while the search bar is open.
     pub search: Option<String>,
     pub status: Option<String>,
+    /// `Some` while a popup menu is open.
+    pub menu: Option<Menu>,
+    bookmarks: Bookmarks,
     pub should_quit: bool,
     matcher: SkimMatcherV2,
+    /// Prefix typed so far for jump-to, and when its last key arrived.
+    jump: String,
+    last_jump: Option<Instant>,
 }
 
 impl App {
     pub fn new() -> Self {
+        let (config, config_error) = Config::load();
+        let (bookmarks, bookmarks_error) = Bookmarks::load();
         let home = env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let mut app = App {
             cwd: home.clone(),
             entries: Vec::new(),
             visible: Vec::new(),
             state: TableState::default(),
-            show_hidden: false,
+            show_hidden: config.show_hidden,
             search: None,
             status: None,
+            menu: None,
+            bookmarks,
             should_quit: false,
             matcher: SkimMatcherV2::default(),
+            jump: String::new(),
+            last_jump: None,
         };
         app.change_dir(home, None);
+        if let Some(err) = config_error.or(bookmarks_error) {
+            app.status = Some(err);
+        }
         app
     }
 
@@ -151,12 +202,136 @@ impl App {
         self.change_dir(parent, from.as_deref());
     }
 
+    /// Extend the jump-to prefix with `c` (or start a new one if the last
+    /// key was too long ago) and return the lowercased prefix.
+    fn jump_prefix(&mut self, c: char) -> String {
+        let now = Instant::now();
+        if self
+            .last_jump
+            .is_none_or(|t| now.duration_since(t) > JUMP_TIMEOUT)
+        {
+            self.jump.clear();
+        }
+        self.last_jump = Some(now);
+        self.jump.extend(c.to_lowercase());
+        self.jump.clone()
+    }
+
+    /// Select the first entry whose name starts with the jump-to prefix.
+    fn jump_to(&mut self, c: char) {
+        let prefix = self.jump_prefix(c);
+        if let Some(index) = (0..self.visible.len())
+            .position(|i| self.entry(i).name.to_lowercase().starts_with(&prefix))
+        {
+            self.state.select(Some(index));
+        }
+    }
+
+    /// Entries of the actions menu, which depend on whether the current
+    /// folder is already bookmarked.
+    pub fn actions(&self) -> Vec<Action> {
+        let bookmark = if self.bookmarks.contains(&self.cwd) {
+            Action::RemoveBookmark
+        } else {
+            Action::Bookmark
+        };
+        vec![Action::Find, bookmark, Action::Quit]
+    }
+
+    pub fn bookmarks(&self) -> &[PathBuf] {
+        self.bookmarks.paths()
+    }
+
+    fn open_menu(&mut self, kind: MenuKind) {
+        if kind == MenuKind::Bookmarks && self.bookmarks.paths().is_empty() {
+            self.status = Some("no bookmarks".to_string());
+            return;
+        }
+        self.menu = Some(Menu {
+            kind,
+            state: ListState::default().with_selected(Some(0)),
+        });
+    }
+
+    fn open_search(&mut self) {
+        self.search = Some(String::new());
+        self.refresh_visible(None);
+    }
+
+    fn run_action(&mut self, action: Action) {
+        match action {
+            Action::Find => self.open_search(),
+            Action::Bookmark => {
+                let result = self.bookmarks.add(self.cwd.clone());
+                self.report_bookmark_save(result, "bookmarked");
+            }
+            Action::RemoveBookmark => {
+                let result = self.bookmarks.remove(&self.cwd.clone());
+                self.report_bookmark_save(result, "removed bookmark");
+            }
+            Action::Quit => self.should_quit = true,
+        }
+    }
+
+    fn report_bookmark_save(&mut self, result: io::Result<()>, done: &str) {
+        self.status = Some(match result {
+            Ok(()) => format!("{done} {}", self.cwd.display()),
+            Err(err) => format!("failed to save bookmarks: {err}"),
+        });
+    }
+
+    fn handle_menu_key(&mut self, key: KeyEvent) {
+        let Some(kind) = self.menu.as_ref().map(|m| m.kind) else {
+            return;
+        };
+        let len = match kind {
+            MenuKind::Actions => self.actions().len(),
+            MenuKind::Bookmarks => self.bookmarks.paths().len(),
+        };
+        let Some(menu) = self.menu.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => self.menu = None,
+            KeyCode::Up => menu.state.select_previous(),
+            KeyCode::Down => menu.state.select_next(),
+            KeyCode::Enter => {
+                let index = menu.state.selected().unwrap_or(0).min(len - 1);
+                self.menu = None;
+                match kind {
+                    MenuKind::Actions => self.run_action(self.actions()[index]),
+                    MenuKind::Bookmarks => {
+                        let path = self.bookmarks.paths()[index].clone();
+                        self.change_dir(path, None);
+                    }
+                }
+            }
+            KeyCode::Char(c) if kind == MenuKind::Bookmarks && is_jump_key(c, key.modifiers) => {
+                let prefix = self.jump_prefix(c);
+                let found = self
+                    .bookmarks
+                    .paths()
+                    .iter()
+                    .position(|p| bookmark_name(p).to_lowercase().starts_with(&prefix));
+                if let (Some(index), Some(menu)) = (found, self.menu.as_mut()) {
+                    menu.state.select(Some(index));
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
             return;
         }
         self.status = None;
+
+        if self.menu.is_some() {
+            self.handle_menu_key(key);
+            return;
+        }
 
         if self.search.is_some() {
             match key.code {
@@ -186,27 +361,41 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
+            KeyCode::Esc => self.should_quit = true,
+            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_menu(MenuKind::Bookmarks)
+            }
+            KeyCode::Up => self.move_selection(-1),
+            KeyCode::Down => self.move_selection(1),
             KeyCode::PageUp => self.move_selection(-10),
             KeyCode::PageDown => self.move_selection(10),
-            KeyCode::Home | KeyCode::Char('g') => self.move_selection(isize::MIN / 2),
-            KeyCode::End | KeyCode::Char('G') => self.move_selection(isize::MAX / 2),
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.activate_selected(),
-            KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => self.go_parent(),
+            KeyCode::Home => self.move_selection(isize::MIN / 2),
+            KeyCode::End => self.move_selection(isize::MAX / 2),
+            KeyCode::Enter | KeyCode::Right => self.activate_selected(),
+            KeyCode::Backspace | KeyCode::Left => self.go_parent(),
+            KeyCode::Char(c) if is_jump_key(c, key.modifiers) => self.jump_to(c),
             KeyCode::Char('.') => {
                 self.show_hidden = !self.show_hidden;
                 let current = self.selected().map(|e| e.name.clone());
                 self.refresh_visible(current.as_deref());
             }
-            KeyCode::Char('/') => {
-                self.search = Some(String::new());
-                self.refresh_visible(None);
-            }
+            KeyCode::Char('/') => self.open_menu(MenuKind::Actions),
             _ => {}
         }
     }
+}
+
+/// Whether `c` should extend the jump-to prefix rather than act as a shortcut.
+fn is_jump_key(c: char, modifiers: KeyModifiers) -> bool {
+    c.is_alphanumeric() && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// The name a bookmark is matched by: its folder name, or the whole path for `/`.
+fn bookmark_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Read a directory, sorted with folders first, then case-insensitively by name.

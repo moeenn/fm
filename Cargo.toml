@@ -7,3 +7,5 @@ edition = "2024"
 fuzzy-matcher = "0.3.7"
 open = "5.4.5"
 ratatui = "0.30"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"

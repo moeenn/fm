@@ -1,4 +1,6 @@
 mod app;
+mod bookmarks;
+mod config;
 mod ui;
 
 use std::io;
