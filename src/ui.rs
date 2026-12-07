@@ -1,5 +1,6 @@
 use std::{
     env,
+    ops::Range,
     path::{Component, Path},
 };
 
@@ -8,7 +9,9 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Cell, Clear, List, ListItem, ListState, Padding, Paragraph, Row, Table},
+    widgets::{
+        Block, Cell, Clear, List, ListItem, ListState, Padding, Paragraph, Row, Table, TableState,
+    },
 };
 
 use crate::app::{App, CONFIRM_CHOICES, MenuKind, MenuLayout, TrashView};
@@ -255,7 +258,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 /// Render the entries of the current folder.
 fn draw_entries(frame: &mut Frame, body: Rect, app: &mut App) {
     let selected = app.state.selected();
-    let rows = (0..app.visible.len()).map(|i| {
+    let (range, mut state) = scroll(&mut app.state, app.visible.len(), body.height);
+    let rows = range.map(|i| {
         let entry = app.entry(i);
         let size = entry.size.map(human_size).unwrap_or_default();
         // Dimming the selected row's size would muddy the inverted highlight.
@@ -285,7 +289,7 @@ fn draw_entries(frame: &mut Frame, body: Rect, app: &mut App) {
     let table = Table::new(rows, [Constraint::Fill(1), Constraint::Length(11)])
         .column_spacing(1)
         .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-    frame.render_stateful_widget(table, body, &mut app.state);
+    frame.render_stateful_widget(table, body, &mut state);
 }
 
 /// Render the trash screen: name and original folder of each item.
@@ -298,7 +302,8 @@ fn draw_trash(frame: &mut Frame, body: Rect, view: &mut TrashView, highlight_col
         return;
     }
     let selected = view.state.selected();
-    let rows = view.items.iter().enumerate().map(|(i, item)| {
+    let (range, mut state) = scroll(&mut view.state, view.items.len(), body.height);
+    let rows = range.map(|i| (i, &view.items[i])).map(|(i, item)| {
         // Dimming the selected row's details would muddy the inverted highlight.
         let detail_style = if selected == Some(i) {
             Style::new()
@@ -324,7 +329,22 @@ fn draw_trash(frame: &mut Frame, body: Rect, view: &mut TrashView, highlight_col
     let table = Table::new(rows, [Constraint::Fill(1), Constraint::Fill(1)])
         .column_spacing(2)
         .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-    frame.render_stateful_widget(table, body, &mut view.state);
+    frame.render_stateful_widget(table, body, &mut state);
+}
+
+/// Scroll `state` so its selection shows in a table `height` rows tall, and
+/// return the range of rows on screen with a state for rendering just those.
+/// Building only the shown rows keeps large folders cheap to draw.
+fn scroll(state: &mut TableState, len: usize, height: u16) -> (Range<usize>, TableState) {
+    let height = usize::from(height).max(1);
+    let mut offset = state.offset().min(len.saturating_sub(1));
+    if let Some(selected) = state.selected() {
+        offset = offset.clamp(selected.saturating_sub(height - 1), selected);
+    }
+    *state.offset_mut() = offset;
+    let range = offset..len.min(offset + height);
+    let shown = TableState::default().with_selected(state.selected().map(|i| i - offset));
+    (range, shown)
 }
 
 /// A bordered block for popups, with dimmed borders but not titles.

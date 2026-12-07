@@ -4,8 +4,15 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-fuzzy-matcher = "0.3.7"
+fuzzy-matcher = { version = "0.3.7", features = ["compact"] }
 open = "5.4.5"
-ratatui = "0.30"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 serde = { version = "1.0.229", features = ["derive"] }
-toml = "1.2.3"
+toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

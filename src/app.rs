@@ -276,6 +276,8 @@ impl TrashView {
 pub struct Entry {
     pub name: String,
     pub path: PathBuf,
+    /// Whether this is a folder (or a link to one), as of the last read.
+    pub is_dir: bool,
     /// Size in bytes; `None` for anything that isn't a file (or a link to one).
     pub size: Option<u64>,
 }
@@ -287,7 +289,7 @@ impl Entry {
 
     /// Display name, with a trailing `/` for folders (including links to folders).
     pub fn display_name(&self) -> String {
-        if self.path.is_dir() {
+        if self.is_dir {
             format!("{}/", self.name)
         } else {
             self.name.clone()
@@ -463,7 +465,7 @@ impl App {
 
         self.visible = match self.search.as_deref() {
             Some(query) if !query.is_empty() => {
-                let mut scored: Vec<(i64, usize)> = candidates
+                let mut scored: Vec<(_, usize)> = candidates
                     .filter_map(|(i, e)| self.matcher.fuzzy_match(&e.name, query).map(|s| (s, i)))
                     .collect();
                 scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -494,7 +496,7 @@ impl App {
         let Some(entry) = self.selected().cloned() else {
             return;
         };
-        if entry.path.is_dir() {
+        if entry.is_dir {
             self.change_dir(entry.path, None);
         } else if let Err(err) = open::that_detached(&entry.path) {
             self.status = Some(format!("failed to open {}: {err}", entry.name));
@@ -685,7 +687,7 @@ impl App {
                 if let Some(entry) = self.targets().first() {
                     self.name_prompt = Some(NamePrompt::new(
                         entry.path.clone(),
-                        ops::duplicate_name(&entry.name, entry.path.is_dir()),
+                        ops::duplicate_name(&entry.name, entry.is_dir),
                         false,
                     ));
                 }
@@ -1285,18 +1287,16 @@ fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
         .filter_map(Result::ok)
         .map(|de| {
             let path = de.path();
-            let size = fs::metadata(&path)
-                .ok()
-                .filter(|m| m.is_file())
-                .map(|m| m.len());
+            let meta = fs::metadata(&path).ok();
             Entry {
                 name: de.file_name().to_string_lossy().into_owned(),
                 path,
-                size,
+                is_dir: meta.as_ref().is_some_and(|m| m.is_dir()),
+                size: meta.filter(|m| m.is_file()).map(|m| m.len()),
             }
         })
         .collect();
 
-    entries.sort_by_cached_key(|e| (!e.path.is_dir(), e.name.to_lowercase()));
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
     Ok(entries)
 }

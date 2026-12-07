@@ -19,6 +19,8 @@ pub struct TrashItem {
     pub original: PathBuf,
     /// Time of trashing as `YYYY-MM-DDThh:mm:ss`.
     deleted_at: String,
+    /// Whether the trashed entry is a folder (links to folders are not).
+    pub is_dir: bool,
 }
 
 impl TrashItem {
@@ -30,13 +32,6 @@ impl TrashItem {
         Ok(dir()?.join("info").join(format!("{}.trashinfo", self.id)))
     }
 
-    /// Whether the trashed entry is a folder (links to folders are not).
-    pub fn is_dir(&self) -> bool {
-        self.file()
-            .and_then(fs::symlink_metadata)
-            .is_ok_and(|m| m.is_dir())
-    }
-
     /// Original name, with a trailing `/` for folders.
     pub fn display_name(&self) -> String {
         let name = self
@@ -44,7 +39,7 @@ impl TrashItem {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.id.clone());
-        if self.is_dir() {
+        if self.is_dir {
             format!("{name}/")
         } else {
             name
@@ -114,7 +109,8 @@ pub fn trash(path: &Path) -> io::Result<()> {
 
 /// Everything in the trash, folders first, then most recently trashed first.
 pub fn list() -> io::Result<Vec<TrashItem>> {
-    let info = dir()?.join("info");
+    let trash = dir()?;
+    let (info, files) = (trash.join("info"), trash.join("files"));
     let entries = match fs::read_dir(&info) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -139,14 +135,15 @@ pub fn list() -> io::Result<Vec<TrashItem>> {
                 }
             }
             Some(TrashItem {
-                id,
                 original: original?,
                 deleted_at,
+                is_dir: fs::symlink_metadata(files.join(&id)).is_ok_and(|m| m.is_dir()),
+                id,
             })
         })
         .collect();
     items.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then(a.id.cmp(&b.id)));
-    items.sort_by_cached_key(|item| !item.is_dir());
+    items.sort_by_key(|item| !item.is_dir);
     Ok(items)
 }
 
