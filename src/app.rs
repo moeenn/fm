@@ -1,6 +1,8 @@
 use std::{
     collections::HashSet,
-    env, fs, io,
+    env, fs,
+    hash::Hash,
+    io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -37,6 +39,11 @@ pub enum Action {
     Trash,
     Bookmark,
     RemoveBookmark,
+    /// Put the targeted trash items back.
+    Restore,
+    /// Delete the targeted trash items for good.
+    Purge,
+    EmptyTrash,
     Quit,
 }
 
@@ -55,6 +62,9 @@ impl Action {
             Action::Trash => "Trash",
             Action::Bookmark => "Add Bookmark",
             Action::RemoveBookmark => "Remove bookmark",
+            Action::Restore => "Restore",
+            Action::Purge => "Delete permanently",
+            Action::EmptyTrash => "Empty trash",
             Action::Quit => "Quit",
         }
     }
@@ -69,16 +79,14 @@ pub enum MenuKind {
     ConfirmUnmount,
     /// Yes/No prompt before trashing `App::pending_delete`.
     ConfirmDelete,
-    Trash,
-    /// What to do with `App::pending_trash`.
-    TrashItem,
+    /// Yes/No prompt before permanently deleting `App::pending_purge`.
+    ConfirmPurge,
+    /// Yes/No prompt before emptying the trash.
+    ConfirmEmpty,
 }
 
 /// Entries of the confirmation menus; the first is selected by default.
 pub const CONFIRM_CHOICES: [&str; 2] = ["No", "Yes"];
-
-/// Entries of the `TrashItem` menu.
-pub const TRASH_ITEM_CHOICES: [&str; 2] = ["Restore", "Delete permanently"];
 
 pub struct Menu {
     pub kind: MenuKind,
@@ -189,6 +197,69 @@ impl GotoPrompt {
     }
 }
 
+/// The trash screen, shown in place of the current folder.
+pub struct TrashView {
+    /// Trash contents, as listed when the screen was last refreshed.
+    pub items: Vec<TrashItem>,
+    pub state: TableState,
+    /// Ids of the items marked with space.
+    marked: HashSet<String>,
+}
+
+impl TrashView {
+    pub fn is_marked(&self, item: &TrashItem) -> bool {
+        self.marked.contains(&item.id)
+    }
+
+    fn toggle_mark(&mut self) {
+        let Some(id) = self.state.selected().map(|i| self.items[i].id.clone()) else {
+            return;
+        };
+        if !self.marked.remove(&id) {
+            self.marked.insert(id);
+        }
+    }
+
+    /// Move the selection by `delta`, marking as described in `extend_marks`.
+    fn extend_mark(&mut self, delta: isize) {
+        let from = self.state.selected();
+        let to = step(&mut self.state, self.items.len(), delta);
+        if let (Some(from), Some(to)) = (from, to) {
+            let (from, to) = (self.items[from].id.clone(), self.items[to].id.clone());
+            extend_marks(&mut self.marked, from, to);
+        }
+    }
+
+    /// Mark every item, or unmark them all if they already are.
+    fn toggle_mark_all(&mut self) {
+        if self.items.iter().all(|t| self.marked.contains(&t.id)) {
+            self.marked.clear();
+        } else {
+            self.marked = self.items.iter().map(|t| t.id.clone()).collect();
+        }
+    }
+
+    /// Items the trash actions apply to: the marked items, or the selected
+    /// item when nothing is marked.
+    fn targets(&self) -> Vec<TrashItem> {
+        let marked: Vec<TrashItem> = self
+            .items
+            .iter()
+            .filter(|t| self.is_marked(t))
+            .cloned()
+            .collect();
+        if marked.is_empty() {
+            self.state
+                .selected()
+                .map(|i| self.items[i].clone())
+                .into_iter()
+                .collect()
+        } else {
+            marked
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub name: String,
@@ -231,10 +302,10 @@ pub struct App {
     pub pending_unmount: Option<Device>,
     /// Entries awaiting confirmation in the `ConfirmDelete` menu.
     pub pending_delete: Vec<PathBuf>,
-    /// Trash contents, as listed when the trash menu was last opened.
-    trash: Vec<TrashItem>,
-    /// Trash item awaiting a choice in the `TrashItem` menu.
-    pub pending_trash: Option<TrashItem>,
+    /// `Some` while the trash screen is shown.
+    pub trash: Option<TrashView>,
+    /// Trash items awaiting confirmation in the `ConfirmPurge` menu.
+    pub pending_purge: Vec<TrashItem>,
     /// Entries of the current folder marked with space.
     marked: HashSet<PathBuf>,
     pub highlight_color: Color,
@@ -268,8 +339,8 @@ impl App {
             devices: Vec::new(),
             pending_unmount: None,
             pending_delete: Vec::new(),
-            trash: Vec::new(),
-            pending_trash: None,
+            trash: None,
+            pending_purge: Vec::new(),
             marked: HashSet::new(),
             highlight_color: config.highlight_color,
             clipboard: None,
@@ -305,6 +376,16 @@ impl App {
         };
         if !self.marked.remove(&path) {
             self.marked.insert(path);
+        }
+    }
+
+    /// Move the selection by `delta`, marking as described in `extend_marks`.
+    fn extend_mark(&mut self, delta: isize) {
+        let from = self.state.selected();
+        let to = step(&mut self.state, self.visible.len(), delta);
+        if let (Some(from), Some(to)) = (from, to) {
+            let (from, to) = (self.entry(from).path.clone(), self.entry(to).path.clone());
+            extend_marks(&mut self.marked, from, to);
         }
     }
 
@@ -385,13 +466,7 @@ impl App {
     }
 
     fn move_selection(&mut self, delta: isize) {
-        let len = self.visible.len();
-        if len == 0 {
-            return;
-        }
-        let current = self.state.selected().unwrap_or(0) as isize;
-        let next = (current + delta).clamp(0, len as isize - 1);
-        self.state.select(Some(next as usize));
+        step(&mut self.state, self.visible.len(), delta);
     }
 
     fn activate_selected(&mut self) {
@@ -447,6 +522,20 @@ impl App {
     /// clipboard, on how many entries are targeted and on whether the
     /// current folder is already bookmarked. No group is empty.
     pub fn action_groups(&self) -> Vec<Vec<Action>> {
+        if let Some(view) = &self.trash {
+            let mut items = Vec::new();
+            if !view.targets().is_empty() {
+                items.extend([Action::Restore, Action::Purge]);
+            }
+            let mut empty = Vec::new();
+            if !view.items.is_empty() {
+                empty.push(Action::EmptyTrash);
+            }
+            return [items, empty, vec![Action::Quit]]
+                .into_iter()
+                .filter(|group| !group.is_empty())
+                .collect();
+        }
         let targets = self.targets().len();
         let mut clipboard = Vec::new();
         if targets > 0 {
@@ -500,10 +589,6 @@ impl App {
         &self.devices
     }
 
-    pub fn trash(&self) -> &[TrashItem] {
-        &self.trash
-    }
-
     fn open_menu(&mut self, kind: MenuKind) {
         if kind == MenuKind::Bookmarks && self.bookmarks.paths().is_empty() {
             self.status = Some("no bookmarks".to_string());
@@ -522,23 +607,30 @@ impl App {
                 }
             }
         }
-        if kind == MenuKind::Trash {
-            match trash::list() {
-                Ok(list) if list.is_empty() => {
-                    self.status = Some("trash is empty".to_string());
-                    return;
-                }
-                Ok(list) => self.trash = list,
-                Err(err) => {
-                    self.status = Some(format!("failed to list trash: {err}"));
-                    return;
-                }
-            }
-        }
         self.menu = Some(Menu {
             kind,
             state: ListState::default().with_selected(Some(0)),
         });
+    }
+
+    /// Show the trash screen, or refresh it while keeping the selected row.
+    fn open_trash(&mut self) {
+        let index = self
+            .trash
+            .as_ref()
+            .and_then(|t| t.state.selected())
+            .unwrap_or(0);
+        match trash::list() {
+            Ok(items) => {
+                let selected = items.len().checked_sub(1).map(|last| index.min(last));
+                self.trash = Some(TrashView {
+                    items,
+                    state: TableState::default().with_selected(selected),
+                    marked: HashSet::new(),
+                });
+            }
+            Err(err) => self.status = Some(format!("failed to list trash: {err}")),
+        }
     }
 
     fn open_search(&mut self) {
@@ -589,7 +681,7 @@ impl App {
             Action::Find => self.open_search(),
             Action::Goto => self.goto = Some(GotoPrompt::new(String::new(), &self.cwd)),
             Action::Devices => self.open_menu(MenuKind::Devices),
-            Action::Trash => self.open_menu(MenuKind::Trash),
+            Action::Trash => self.open_trash(),
             Action::Bookmark => {
                 let result = self.bookmarks.add(self.cwd.clone());
                 self.report_bookmark_save(result, "bookmarked");
@@ -598,6 +690,19 @@ impl App {
                 let result = self.bookmarks.remove(&self.cwd.clone());
                 self.report_bookmark_save(result, "removed bookmark");
             }
+            Action::Restore => {
+                let items = self.trash.as_ref().map(TrashView::targets);
+                self.restore(items.unwrap_or_default());
+            }
+            Action::Purge => {
+                self.pending_purge = self
+                    .trash
+                    .as_ref()
+                    .map(TrashView::targets)
+                    .unwrap_or_default();
+                self.open_menu(MenuKind::ConfirmPurge);
+            }
+            Action::EmptyTrash => self.open_menu(MenuKind::ConfirmEmpty),
             Action::Quit => self.should_quit = true,
         }
     }
@@ -656,21 +761,44 @@ impl App {
         });
     }
 
-    /// Restore or permanently delete `item`, then return to the trash menu.
-    fn handle_trash_item(&mut self, item: TrashItem, choice: &str) {
-        let name = item.display_name();
-        let restore = choice == "Restore";
-        let result = if restore {
-            trash::restore(&item)
-        } else {
-            trash::purge(&item)
-        };
+    /// Move trash `items` back where they came from.
+    fn restore(&mut self, items: Vec<TrashItem>) {
+        let failed: Vec<String> = items
+            .iter()
+            .filter_map(|item| {
+                trash::restore(item)
+                    .err()
+                    .map(|err| format!("{}: {err}", item.display_name()))
+            })
+            .collect();
+        // Restored entries may land in the current folder.
         self.reload(None);
-        self.open_menu(MenuKind::Trash);
+        self.open_trash();
+        let done = format!("restored {}", count(items.len() - failed.len()));
+        self.status = Some(summary(done, &failed));
+    }
+
+    /// Delete trash `items` for good.
+    fn purge(&mut self, items: Vec<TrashItem>) {
+        let failed: Vec<String> = items
+            .iter()
+            .filter_map(|item| {
+                trash::purge(item)
+                    .err()
+                    .map(|err| format!("{}: {err}", item.display_name()))
+            })
+            .collect();
+        self.open_trash();
+        let done = format!("permanently deleted {}", count(items.len() - failed.len()));
+        self.status = Some(summary(done, &failed));
+    }
+
+    fn empty_trash(&mut self) {
+        let result = trash::empty();
+        self.open_trash();
         self.status = Some(match result {
-            Ok(()) if restore => format!("restored {}", item.original.display()),
-            Ok(()) => format!("permanently deleted {name}"),
-            Err(err) => format!("failed to {} {name}: {err}", choice.to_lowercase()),
+            Ok(()) => "emptied trash".to_string(),
+            Err(err) => format!("failed to empty trash: {err}"),
         });
     }
 
@@ -814,9 +942,10 @@ impl App {
             MenuKind::Actions => self.actions().len(),
             MenuKind::Bookmarks => self.bookmarks.paths().len(),
             MenuKind::Devices => self.devices.len(),
-            MenuKind::ConfirmUnmount | MenuKind::ConfirmDelete => CONFIRM_CHOICES.len(),
-            MenuKind::Trash => self.trash.len(),
-            MenuKind::TrashItem => TRASH_ITEM_CHOICES.len(),
+            MenuKind::ConfirmUnmount
+            | MenuKind::ConfirmDelete
+            | MenuKind::ConfirmPurge
+            | MenuKind::ConfirmEmpty => CONFIRM_CHOICES.len(),
         };
         let Some(menu) = self.menu.as_mut() else {
             return;
@@ -826,10 +955,7 @@ impl App {
                 self.menu = None;
                 self.pending_unmount = None;
                 self.pending_delete.clear();
-                // Backing out of an item's options returns to the trash list.
-                if self.pending_trash.take().is_some() {
-                    self.open_menu(MenuKind::Trash);
-                }
+                self.pending_purge.clear();
             }
             KeyCode::Up => menu.state.select_previous(),
             // Clamped here because the actions menu is drawn from a copy of
@@ -861,13 +987,15 @@ impl App {
                             self.delete(paths);
                         }
                     }
-                    MenuKind::Trash => {
-                        self.pending_trash = Some(self.trash[index].clone());
-                        self.open_menu(MenuKind::TrashItem);
+                    MenuKind::ConfirmPurge => {
+                        let items = std::mem::take(&mut self.pending_purge);
+                        if CONFIRM_CHOICES[index] == "Yes" {
+                            self.purge(items);
+                        }
                     }
-                    MenuKind::TrashItem => {
-                        if let Some(item) = self.pending_trash.take() {
-                            self.handle_trash_item(item, TRASH_ITEM_CHOICES[index]);
+                    MenuKind::ConfirmEmpty => {
+                        if CONFIRM_CHOICES[index] == "Yes" {
+                            self.empty_trash();
                         }
                     }
                 }
@@ -883,6 +1011,31 @@ impl App {
                     menu.state.select(Some(index));
                 }
             }
+            _ => {}
+        }
+    }
+
+    fn handle_trash_key(&mut self, key: KeyEvent) {
+        let Some(view) = self.trash.as_mut() else {
+            return;
+        };
+        let len = view.items.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Left => self.trash = None,
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                view.toggle_mark_all()
+            }
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => view.extend_mark(-1),
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => view.extend_mark(1),
+            KeyCode::Up => _ = step(&mut view.state, len, -1),
+            KeyCode::Down => _ = step(&mut view.state, len, 1),
+            KeyCode::PageUp => _ = step(&mut view.state, len, -10),
+            KeyCode::PageDown => _ = step(&mut view.state, len, 10),
+            KeyCode::Home => _ = step(&mut view.state, len, isize::MIN / 2),
+            KeyCode::End => _ = step(&mut view.state, len, isize::MAX / 2),
+            KeyCode::Char(' ') => view.toggle_mark(),
+            KeyCode::Delete if !view.targets().is_empty() => self.run_action(Action::Purge),
+            KeyCode::Char('/') => self.open_menu(MenuKind::Actions),
             _ => {}
         }
     }
@@ -906,6 +1059,11 @@ impl App {
 
         if self.menu.is_some() {
             self.handle_menu_key(key);
+            return;
+        }
+
+        if self.trash.is_some() {
+            self.handle_trash_key(key);
             return;
         }
 
@@ -947,6 +1105,13 @@ impl App {
             KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.toggle_mark_all()
             }
+            KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.show_hidden = !self.show_hidden;
+                let current = self.selected().map(|e| e.name.clone());
+                self.refresh_visible(current.as_deref());
+            }
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => self.extend_mark(-1),
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => self.extend_mark(1),
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
             KeyCode::PageUp => self.move_selection(-10),
@@ -956,17 +1121,9 @@ impl App {
             KeyCode::Enter | KeyCode::Right => self.activate_selected(),
             KeyCode::Backspace | KeyCode::Left => self.go_parent(),
             KeyCode::Char(c) if is_jump_key(c, key.modifiers) => self.jump_to(c),
-            KeyCode::Char(' ') => {
-                self.toggle_mark();
-                self.move_selection(1);
-            }
+            KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Delete if !self.targets().is_empty() => self.run_action(Action::Delete),
             KeyCode::F(2) if self.marked.is_empty() => self.run_action(Action::Rename),
-            KeyCode::Char('.') => {
-                self.show_hidden = !self.show_hidden;
-                let current = self.selected().map(|e| e.name.clone());
-                self.refresh_visible(current.as_deref());
-            }
             KeyCode::Char('/') => self.open_menu(MenuKind::Actions),
             _ => {}
         }
@@ -976,6 +1133,39 @@ impl App {
 /// Whether `c` should extend the jump-to prefix rather than act as a shortcut.
 fn is_jump_key(c: char, modifiers: KeyModifiers) -> bool {
     c.is_alphanumeric() && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// Move the selection of a table with `len` rows by `delta`, staying in
+/// bounds, and return the new selection.
+fn step(state: &mut TableState, len: usize, delta: isize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let current = state.selected().unwrap_or(0) as isize;
+    let next = (current + delta).clamp(0, len as isize - 1) as usize;
+    state.select(Some(next));
+    Some(next)
+}
+
+/// Update marks for a shift+arrow move of the selection from `from` to `to`.
+/// Moving onto a marked entry unmarks the one left behind, so retracing a
+/// range shrinks it and running over marked entries clears them; otherwise
+/// both entries are marked.
+fn extend_marks<K: Eq + Hash>(marked: &mut HashSet<K>, from: K, to: K) {
+    if from != to && marked.contains(&to) {
+        marked.remove(&from);
+    } else {
+        marked.insert(from);
+        marked.insert(to);
+    }
+}
+
+/// `done`, followed by how many failed and the first failure if any did.
+fn summary(done: String, failed: &[String]) -> String {
+    match failed.first() {
+        None => done,
+        Some(err) => format!("{done}, {} failed: {err}", failed.len()),
+    }
 }
 
 /// `1 item`, `3 items`.

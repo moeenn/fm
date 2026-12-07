@@ -14,9 +14,10 @@ use crate::ops;
 #[derive(Debug, Clone)]
 pub struct TrashItem {
     /// Name under `files/` and, with `.trashinfo`, under `info/`.
-    id: String,
+    pub id: String,
     /// Where the entry was trashed from.
     pub original: PathBuf,
+    /// Time of trashing as `YYYY-MM-DDThh:mm:ss`.
     deleted_at: String,
 }
 
@@ -29,6 +30,13 @@ impl TrashItem {
         Ok(dir()?.join("info").join(format!("{}.trashinfo", self.id)))
     }
 
+    /// Whether the trashed entry is a folder (links to folders are not).
+    pub fn is_dir(&self) -> bool {
+        self.file()
+            .and_then(fs::symlink_metadata)
+            .is_ok_and(|m| m.is_dir())
+    }
+
     /// Original name, with a trailing `/` for folders.
     pub fn display_name(&self) -> String {
         let name = self
@@ -36,11 +44,11 @@ impl TrashItem {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.id.clone());
-        let is_dir = self
-            .file()
-            .and_then(fs::symlink_metadata)
-            .is_ok_and(|m| m.is_dir());
-        if is_dir { format!("{name}/") } else { name }
+        if self.is_dir() {
+            format!("{name}/")
+        } else {
+            name
+        }
     }
 }
 
@@ -104,7 +112,7 @@ pub fn trash(path: &Path) -> io::Result<()> {
     result
 }
 
-/// Everything in the trash, most recently trashed first.
+/// Everything in the trash, folders first, then most recently trashed first.
 pub fn list() -> io::Result<Vec<TrashItem>> {
     let info = dir()?.join("info");
     let entries = match fs::read_dir(&info) {
@@ -138,6 +146,7 @@ pub fn list() -> io::Result<Vec<TrashItem>> {
         })
         .collect();
     items.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then(a.id.cmp(&b.id)));
+    items.sort_by_cached_key(|item| !item.is_dir());
     Ok(items)
 }
 
@@ -163,6 +172,24 @@ pub fn purge(item: &TrashItem) -> io::Result<()> {
         _ => {}
     }
     fs::remove_file(item.info()?)
+}
+
+/// Delete everything in the trash for good, including entries whose info
+/// file is missing or unreadable.
+pub fn empty() -> io::Result<()> {
+    let trash = dir()?;
+    // Files go first so a failure leaves their info, and so the listing, intact.
+    for sub in ["files", "info"] {
+        let entries = match fs::read_dir(trash.join(sub)) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            ops::remove(&entry?.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// Percent-encode a path for the `Path=` key, keeping `/` and unreserved bytes.

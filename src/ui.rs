@@ -6,12 +6,12 @@ use std::{
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table},
 };
 
-use crate::app::{App, CONFIRM_CHOICES, MenuKind, TRASH_ITEM_CHOICES};
+use crate::app::{App, CONFIRM_CHOICES, MenuKind, TrashView};
 
 /// Total width of the actions menu, borders included.
 const ACTIONS_MENU_WIDTH: u16 = 60;
@@ -24,44 +24,26 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     ])
     .areas(frame.area());
 
+    let title = match app.trash {
+        Some(_) => Line::from("Trash"),
+        None => breadcrumbs(&app.cwd),
+    };
     frame.render_widget(
-        Paragraph::new(breadcrumbs(&app.cwd)).style(Style::new().add_modifier(Modifier::BOLD)),
+        Paragraph::new(title).style(Style::new().add_modifier(Modifier::BOLD)),
         header,
     );
 
-    let selected = app.state.selected();
-    let rows = (0..app.visible.len()).map(|i| {
-        let entry = app.entry(i);
-        let size = entry.size.map(human_size).unwrap_or_default();
-        // Dimming the selected row's size would muddy the inverted highlight.
-        let size_style = if selected == Some(i) {
-            Style::new()
-        } else {
-            Style::new().add_modifier(Modifier::DIM)
-        };
-        let row = Row::new([
-            Cell::from(format!(" {}", entry.display_name())),
-            Cell::from(Line::styled(format!("{size} "), size_style).right_aligned()),
-        ]);
-        // Marked rows keep their colour when selected, so the inverted highlight shows it.
-        if app.is_marked(entry) {
-            row.style(
-                Style::new()
-                    .fg(app.highlight_color)
-                    .add_modifier(Modifier::BOLD),
-            )
-        // Selected rows keep default colours so the inverted highlight is consistent.
-        } else if entry.is_hidden() && selected != Some(i) {
-            row.style(Style::new().add_modifier(Modifier::DIM))
-        } else {
-            row
-        }
-    });
-    let table = Table::new(rows, [Constraint::Fill(1), Constraint::Length(11)])
-        .column_spacing(1)
-        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-    frame.render_stateful_widget(table, body, &mut app.state);
+    if let Some(view) = app.trash.as_mut() {
+        draw_trash(frame, body, view, app.highlight_color);
+    } else {
+        draw_entries(frame, body, app);
+    }
 
+    let hints = if app.trash.is_some() {
+        "space: mark  ctrl+a: mark all  /: actions  del: delete permanently  esc: back"
+    } else {
+        "space: mark  ctrl+a: mark all  ctrl+h: hidden  /: actions  ctrl+b: bookmarks  ctrl+d: devices  esc: quit"
+    };
     let footer_line = match (&app.search, &app.status) {
         // Errors from the goto prompt show until the next key.
         (None, None) if let Some(prompt) = &app.goto => {
@@ -83,7 +65,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         (None, Some(status)) => Line::from(status.as_str()),
         (None, None) => Line::from(Span::styled(
-            "space: mark  ctrl+a: mark all  .: hidden  /: actions  ctrl+b: bookmarks  ctrl+d: devices  esc: quit",
+            hints,
             Style::new().add_modifier(Modifier::DIM),
         )),
     };
@@ -213,31 +195,31 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 ACTIONS_MENU_WIDTH,
             )
         }
-        MenuKind::Trash => {
-            let labels: Vec<String> = app
-                .trash()
-                .iter()
-                .map(|t| format!(" {} ", t.display_name()))
-                .collect();
-            let longest = labels.iter().map(|i| i.chars().count()).max().unwrap_or(0) as u16;
-            let items = labels.into_iter().map(ListItem::new).collect();
-            (
-                " Trash ".to_string(),
-                items,
-                (longest + 2).max(ACTIONS_MENU_WIDTH),
-            )
-        }
-        MenuKind::TrashItem => {
-            let name = app
-                .pending_trash
-                .as_ref()
-                .map(|t| t.display_name())
-                .unwrap_or_default();
-            let items = TRASH_ITEM_CHOICES
+        MenuKind::ConfirmPurge => {
+            let what = match app.pending_purge.as_slice() {
+                [item] => item.display_name(),
+                items => format!("{} items", items.len()),
+            };
+            let items = CONFIRM_CHOICES
                 .iter()
                 .map(|c| ListItem::new(format!(" {c}")))
                 .collect();
-            (format!(" {name} "), items, ACTIONS_MENU_WIDTH)
+            (
+                format!(" Permanently delete {what}? "),
+                items,
+                ACTIONS_MENU_WIDTH,
+            )
+        }
+        MenuKind::ConfirmEmpty => {
+            let items = CONFIRM_CHOICES
+                .iter()
+                .map(|c| ListItem::new(format!(" {c}")))
+                .collect();
+            (
+                " Permanently delete everything in trash? ".to_string(),
+                items,
+                ACTIONS_MENU_WIDTH,
+            )
         }
     };
     if kind == MenuKind::Actions {
@@ -257,6 +239,81 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     } else if let Some(menu) = app.menu.as_mut() {
         draw_menu(frame, body, &title, items, width, &mut menu.state);
     }
+}
+
+/// Render the entries of the current folder.
+fn draw_entries(frame: &mut Frame, body: Rect, app: &mut App) {
+    let selected = app.state.selected();
+    let rows = (0..app.visible.len()).map(|i| {
+        let entry = app.entry(i);
+        let size = entry.size.map(human_size).unwrap_or_default();
+        // Dimming the selected row's size would muddy the inverted highlight.
+        let size_style = if selected == Some(i) {
+            Style::new()
+        } else {
+            Style::new().add_modifier(Modifier::DIM)
+        };
+        let row = Row::new([
+            Cell::from(format!(" {}", entry.display_name())),
+            Cell::from(Line::styled(format!("{size} "), size_style).right_aligned()),
+        ]);
+        // Marked rows keep their colour when selected, so the inverted highlight shows it.
+        if app.is_marked(entry) {
+            row.style(
+                Style::new()
+                    .fg(app.highlight_color)
+                    .add_modifier(Modifier::BOLD),
+            )
+        // Selected rows keep default colours so the inverted highlight is consistent.
+        } else if entry.is_hidden() && selected != Some(i) {
+            row.style(Style::new().add_modifier(Modifier::DIM))
+        } else {
+            row
+        }
+    });
+    let table = Table::new(rows, [Constraint::Fill(1), Constraint::Length(11)])
+        .column_spacing(1)
+        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    frame.render_stateful_widget(table, body, &mut app.state);
+}
+
+/// Render the trash screen: name and original folder of each item.
+fn draw_trash(frame: &mut Frame, body: Rect, view: &mut TrashView, highlight_color: Color) {
+    if view.items.is_empty() {
+        frame.render_widget(
+            Paragraph::new(" Trash is empty").style(Style::new().add_modifier(Modifier::DIM)),
+            body,
+        );
+        return;
+    }
+    let selected = view.state.selected();
+    let rows = view.items.iter().enumerate().map(|(i, item)| {
+        // Dimming the selected row's details would muddy the inverted highlight.
+        let detail_style = if selected == Some(i) {
+            Style::new()
+        } else {
+            Style::new().add_modifier(Modifier::DIM)
+        };
+        let folder = item.original.parent().map(tilde).unwrap_or_default();
+        let row = Row::new([
+            Cell::from(format!(" {}", item.display_name())),
+            Cell::from(Span::styled(folder, detail_style)),
+        ]);
+        // Marked rows keep their colour when selected, so the inverted highlight shows it.
+        if view.is_marked(item) {
+            row.style(
+                Style::new()
+                    .fg(highlight_color)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            row
+        }
+    });
+    let table = Table::new(rows, [Constraint::Fill(1), Constraint::Fill(1)])
+        .column_spacing(2)
+        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    frame.render_stateful_widget(table, body, &mut view.state);
 }
 
 /// Render a menu as a bordered popup of `width` columns centred in `area`.
