@@ -18,7 +18,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             show_hidden: false,
-            highlight_color: Color::Indexed(5),
+            highlight_color: Color::Indexed(6),
         }
     }
 }

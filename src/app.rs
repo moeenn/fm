@@ -16,7 +16,7 @@ use crate::{
     bookmarks::Bookmarks,
     config::Config,
     devices::{self, Device},
-    ops,
+    goto, ops,
     trash::{self, TrashItem},
 };
 
@@ -32,6 +32,7 @@ pub enum Action {
     Duplicate,
     Rename,
     Find,
+    Goto,
     Devices,
     Trash,
     Bookmark,
@@ -49,6 +50,7 @@ impl Action {
             Action::Duplicate => "Duplicate",
             Action::Rename => "Rename",
             Action::Find => "Find",
+            Action::Goto => "Goto",
             Action::Devices => "Devices",
             Action::Trash => "Trash",
             Action::Bookmark => "Add Bookmark",
@@ -91,33 +93,99 @@ pub struct Clipboard {
     pub cut: bool,
 }
 
+/// A single-line text field.
+pub struct TextInput {
+    pub text: String,
+    /// Cursor position in `text`, in characters.
+    pub cursor: usize,
+}
+
+impl TextInput {
+    /// A field holding `text`, with the cursor at its end.
+    fn new(text: String) -> Self {
+        let cursor = text.chars().count();
+        TextInput { text, cursor }
+    }
+
+    /// Byte offset in `text` of the character at `cursor`.
+    fn byte_index(&self) -> usize {
+        self.text
+            .char_indices()
+            .nth(self.cursor)
+            .map_or(self.text.len(), |(i, _)| i)
+    }
+
+    /// Apply a cursor movement or edit; returns whether `text` changed.
+    fn edit(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.text.chars().count()),
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                let index = self.byte_index();
+                self.text.remove(index);
+                return true;
+            }
+            KeyCode::Char(c) => {
+                let index = self.byte_index();
+                self.text.insert(index, c);
+                self.cursor += 1;
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
 /// The new-name prompt of the duplicate and rename actions.
 pub struct NamePrompt {
     pub source: PathBuf,
-    pub name: String,
+    pub name: TextInput,
     /// Rename `source` instead of duplicating it.
     pub rename: bool,
-    /// Cursor position in `name`, in characters.
-    pub cursor: usize,
 }
 
 impl NamePrompt {
     fn new(source: PathBuf, name: String, rename: bool) -> Self {
-        let cursor = name.chars().count();
         NamePrompt {
             source,
-            name,
+            name: TextInput::new(name),
             rename,
-            cursor,
+        }
+    }
+}
+
+/// The path prompt of the goto action.
+pub struct GotoPrompt {
+    pub input: TextInput,
+    /// Completions of `input`, cycled through with tab.
+    suggestions: Vec<String>,
+    /// Index into `suggestions` of the one offered.
+    current: usize,
+}
+
+impl GotoPrompt {
+    fn new(text: String, cwd: &Path) -> Self {
+        GotoPrompt {
+            suggestions: goto::suggestions(&text, cwd),
+            input: TextInput::new(text),
+            current: 0,
         }
     }
 
-    /// Byte offset in `name` of the character at `cursor`.
-    fn byte_index(&self) -> usize {
-        self.name
+    /// The part of the offered suggestion past the typed text, shown after
+    /// the cursor while it sits at the end of the input.
+    pub fn completion(&self) -> Option<&str> {
+        let suggestion = self.suggestions.get(self.current)?;
+        let typed = self.input.text.chars().count();
+        if self.input.cursor < typed {
+            return None;
+        }
+        suggestion
             .char_indices()
-            .nth(self.cursor)
-            .map_or(self.name.len(), |(i, _)| i)
+            .nth(typed)
+            .map(|(i, _)| &suggestion[i..])
     }
 }
 
@@ -173,6 +241,8 @@ pub struct App {
     clipboard: Option<Clipboard>,
     /// `Some` while the duplicate or rename prompt is open.
     pub name_prompt: Option<NamePrompt>,
+    /// `Some` while the goto prompt is open.
+    pub goto: Option<GotoPrompt>,
     pub should_quit: bool,
     matcher: SkimMatcherV2,
     /// Prefix typed so far for jump-to, and when its last key arrived.
@@ -204,6 +274,7 @@ impl App {
             highlight_color: config.highlight_color,
             clipboard: None,
             name_prompt: None,
+            goto: None,
             should_quit: false,
             matcher: SkimMatcherV2::default(),
             jump: String::new(),
@@ -234,6 +305,20 @@ impl App {
         };
         if !self.marked.remove(&path) {
             self.marked.insert(path);
+        }
+    }
+
+    /// Mark every visible entry, or unmark them all if they already are.
+    fn toggle_mark_all(&mut self) {
+        let paths: Vec<PathBuf> = (0..self.visible.len())
+            .map(|i| self.entry(i).path.clone())
+            .collect();
+        if paths.iter().all(|p| self.marked.contains(p)) {
+            for path in &paths {
+                self.marked.remove(path);
+            }
+        } else {
+            self.marked.extend(paths);
         }
     }
 
@@ -358,41 +443,53 @@ impl App {
         }
     }
 
-    /// Entries of the actions menu, which depend on the clipboard, on how
-    /// many entries are targeted and on whether the current folder is
-    /// already bookmarked.
-    pub fn actions(&self) -> Vec<Action> {
-        let mut actions = Vec::new();
+    /// Entries of the actions menu in separated groups, which depend on the
+    /// clipboard, on how many entries are targeted and on whether the
+    /// current folder is already bookmarked. No group is empty.
+    pub fn action_groups(&self) -> Vec<Vec<Action>> {
+        let targets = self.targets().len();
+        let mut clipboard = Vec::new();
+        if targets > 0 {
+            clipboard.extend([Action::Cut, Action::Copy]);
+        }
         if self
             .clipboard
             .as_ref()
             .is_some_and(|c| c.source != self.cwd)
         {
-            actions.push(Action::Paste);
+            clipboard.push(Action::Paste);
         }
-        let targets = self.targets().len();
+        let mut edit = Vec::new();
         if targets > 0 {
-            actions.extend([Action::Cut, Action::Copy, Action::Delete]);
+            edit.push(Action::Delete);
         }
         if targets == 1 {
-            actions.push(Action::Duplicate);
+            edit.push(Action::Duplicate);
         }
         if targets == 1 && self.marked.is_empty() {
-            actions.push(Action::Rename);
+            edit.push(Action::Rename);
         }
         let bookmark = if self.bookmarks.contains(&self.cwd) {
             Action::RemoveBookmark
         } else {
             Action::Bookmark
         };
-        actions.extend([
-            Action::Find,
-            Action::Devices,
-            Action::Trash,
-            bookmark,
-            Action::Quit,
-        ]);
-        actions
+        [
+            clipboard,
+            edit,
+            vec![Action::Find, Action::Goto],
+            vec![Action::Devices, Action::Trash],
+            vec![bookmark],
+            vec![Action::Quit],
+        ]
+        .into_iter()
+        .filter(|group| !group.is_empty())
+        .collect()
+    }
+
+    /// Entries of the actions menu, without separators.
+    pub fn actions(&self) -> Vec<Action> {
+        self.action_groups().into_iter().flatten().collect()
     }
 
     pub fn bookmarks(&self) -> &[PathBuf] {
@@ -490,6 +587,7 @@ impl App {
                 }
             }
             Action::Find => self.open_search(),
+            Action::Goto => self.goto = Some(GotoPrompt::new(String::new(), &self.cwd)),
             Action::Devices => self.open_menu(MenuKind::Devices),
             Action::Trash => self.open_menu(MenuKind::Trash),
             Action::Bookmark => {
@@ -582,20 +680,8 @@ impl App {
         };
         match key.code {
             KeyCode::Esc => self.name_prompt = None,
-            KeyCode::Left => prompt.cursor = prompt.cursor.saturating_sub(1),
-            KeyCode::Right => prompt.cursor = (prompt.cursor + 1).min(prompt.name.chars().count()),
-            KeyCode::Backspace if prompt.cursor > 0 => {
-                prompt.cursor -= 1;
-                let index = prompt.byte_index();
-                prompt.name.remove(index);
-            }
-            KeyCode::Char(c) => {
-                let index = prompt.byte_index();
-                prompt.name.insert(index, c);
-                prompt.cursor += 1;
-            }
             KeyCode::Enter => {
-                let name = prompt.name.trim().to_string();
+                let name = prompt.name.text.trim().to_string();
                 if name.is_empty() || name == "." || name == ".." || name.contains('/') {
                     self.status = Some(format!("invalid name: {name:?}"));
                     return;
@@ -630,7 +716,57 @@ impl App {
                     }
                 }
             }
-            _ => {}
+            code => {
+                prompt.name.edit(code);
+            }
+        }
+    }
+
+    fn handle_goto_key(&mut self, key: KeyEvent) {
+        let Some(prompt) = self.goto.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => self.goto = None,
+            KeyCode::Tab if prompt.suggestions.len() > 1 => {
+                prompt.current = (prompt.current + 1) % prompt.suggestions.len();
+            }
+            // Accept the offered suggestion; tab does too when it is the only one.
+            KeyCode::Tab if prompt.suggestions.len() == 1 => {
+                let text = prompt.suggestions[0].clone();
+                *prompt = GotoPrompt::new(text, &self.cwd);
+            }
+            KeyCode::Right if prompt.completion().is_some() => {
+                let text = prompt.suggestions[prompt.current].clone();
+                *prompt = GotoPrompt::new(text, &self.cwd);
+            }
+            KeyCode::Enter => {
+                let text = prompt.input.text.trim().to_string();
+                if text.is_empty() {
+                    self.goto = None;
+                    return;
+                }
+                let path = goto::resolve(&text, &self.cwd);
+                if path.is_dir() {
+                    self.goto = None;
+                    self.change_dir(path, None);
+                } else if let (true, Some(parent), Some(name)) =
+                    (path.exists(), path.parent(), path.file_name())
+                {
+                    // A file opens its folder with the file selected.
+                    let name = name.to_string_lossy().into_owned();
+                    self.goto = None;
+                    self.change_dir(parent.to_path_buf(), Some(&name));
+                } else {
+                    self.status = Some(format!("no such folder: {}", path.display()));
+                }
+            }
+            code => {
+                if prompt.input.edit(code) {
+                    prompt.suggestions = goto::suggestions(&prompt.input.text, &self.cwd);
+                    prompt.current = 0;
+                }
+            }
         }
     }
 
@@ -696,7 +832,12 @@ impl App {
                 }
             }
             KeyCode::Up => menu.state.select_previous(),
-            KeyCode::Down => menu.state.select_next(),
+            // Clamped here because the actions menu is drawn from a copy of
+            // this state, which ratatui would otherwise clamp when rendering.
+            KeyCode::Down if len > 0 => {
+                let next = menu.state.selected().map_or(0, |i| (i + 1).min(len - 1));
+                menu.state.select(Some(next));
+            }
             KeyCode::Enter => {
                 let index = menu.state.selected().unwrap_or(0).min(len - 1);
                 self.menu = None;
@@ -758,6 +899,11 @@ impl App {
             return;
         }
 
+        if self.goto.is_some() {
+            self.handle_goto_key(key);
+            return;
+        }
+
         if self.menu.is_some() {
             self.handle_menu_key(key);
             return;
@@ -797,6 +943,9 @@ impl App {
             }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_menu(MenuKind::Devices)
+            }
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.toggle_mark_all()
             }
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),

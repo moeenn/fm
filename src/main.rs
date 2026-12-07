@@ -2,6 +2,7 @@ mod app;
 mod bookmarks;
 mod config;
 mod devices;
+mod goto;
 mod ops;
 mod trash;
 mod ui;

@@ -33,9 +33,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let rows = (0..app.visible.len()).map(|i| {
         let entry = app.entry(i);
         let size = entry.size.map(human_size).unwrap_or_default();
+        // Dimming the selected row's size would muddy the inverted highlight.
+        let size_style = if selected == Some(i) {
+            Style::new()
+        } else {
+            Style::new().add_modifier(Modifier::DIM)
+        };
         let row = Row::new([
             Cell::from(format!(" {}", entry.display_name())),
-            Cell::from(Line::from(format!("{size} ")).right_aligned()),
+            Cell::from(Line::styled(format!("{size} "), size_style).right_aligned()),
         ]);
         // Marked rows keep their colour when selected, so the inverted highlight shows it.
         if app.is_marked(entry) {
@@ -57,13 +63,27 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     frame.render_stateful_widget(table, body, &mut app.state);
 
     let footer_line = match (&app.search, &app.status) {
+        // Errors from the goto prompt show until the next key.
+        (None, None) if let Some(prompt) = &app.goto => {
+            const PREFIX: &str = "Go to: ";
+            let cursor = PREFIX.chars().count() + prompt.input.cursor;
+            frame.set_cursor_position((footer.x + cursor as u16, footer.y));
+            let mut spans = vec![Span::raw(PREFIX), Span::raw(prompt.input.text.as_str())];
+            if let Some(completion) = prompt.completion() {
+                spans.push(Span::styled(
+                    completion,
+                    Style::new().add_modifier(Modifier::DIM),
+                ));
+            }
+            Line::from(spans)
+        }
         (Some(query), _) => {
             frame.set_cursor_position((footer.x + 1 + query.chars().count() as u16, footer.y));
             Line::from(vec![Span::raw("/"), Span::raw(query.as_str())])
         }
         (None, Some(status)) => Line::from(status.as_str()),
         (None, None) => Line::from(Span::styled(
-            "space: mark  .: hidden  /: actions  ctrl+b: bookmarks  ctrl+d: devices  esc: quit",
+            "space: mark  ctrl+a: mark all  .: hidden  /: actions  ctrl+b: bookmarks  ctrl+d: devices  esc: quit",
             Style::new().add_modifier(Modifier::DIM),
         )),
     };
@@ -76,7 +96,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         );
         frame.render_widget(Clear, popup);
         frame.render_widget(
-            Paragraph::new(format!(" {}", prompt.name)).block(Block::bordered().title(
+            Paragraph::new(format!(" {}", prompt.name.text)).block(Block::bordered().title(
                 if prompt.rename {
                     " Rename to "
                 } else {
@@ -85,7 +105,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             )),
             popup,
         );
-        let cursor = popup.x + 2 + prompt.cursor as u16;
+        let cursor = popup.x + 2 + prompt.name.cursor as u16;
         frame.set_cursor_position((cursor.min(popup.right().saturating_sub(2)), popup.y + 1));
         return;
     }
@@ -96,11 +116,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let selected = app.menu.as_ref().and_then(|m| m.state.selected());
     let (title, items, width): (String, Vec<ListItem>, u16) = match kind {
         MenuKind::Actions => {
-            let items = app
-                .actions()
-                .into_iter()
-                .map(|a| ListItem::new(format!(" {}", a.label())))
-                .collect();
+            let inner = ACTIONS_MENU_WIDTH.min(body.width).saturating_sub(2) as usize;
+            let mut items = Vec::new();
+            for (i, group) in app.action_groups().into_iter().enumerate() {
+                if i > 0 {
+                    items.push(ListItem::new("─".repeat(inner)));
+                }
+                items.extend(
+                    group
+                        .into_iter()
+                        .map(|a| ListItem::new(format!(" {}", a.label()))),
+                );
+            }
             (" Actions ".to_string(), items, ACTIONS_MENU_WIDTH)
         }
         MenuKind::Bookmarks => {
@@ -213,7 +240,21 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             (format!(" {name} "), items, ACTIONS_MENU_WIDTH)
         }
     };
-    if let Some(menu) = app.menu.as_mut() {
+    if kind == MenuKind::Actions {
+        // The menu state indexes actions; shift it past the separators above.
+        let groups = app.action_groups();
+        let mut index = selected.unwrap_or(0);
+        let mut row = 0;
+        for group in &groups {
+            if index < group.len() {
+                break;
+            }
+            index -= group.len();
+            row += group.len() + 1;
+        }
+        let mut state = ListState::default().with_selected(Some(row + index));
+        draw_menu(frame, body, &title, items, width, &mut state);
+    } else if let Some(menu) = app.menu.as_mut() {
         draw_menu(frame, body, &title, items, width, &mut menu.state);
     }
 }
