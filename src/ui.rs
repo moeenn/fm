@@ -8,10 +8,10 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table},
+    widgets::{Block, Cell, Clear, List, ListItem, ListState, Padding, Paragraph, Row, Table},
 };
 
-use crate::app::{App, CONFIRM_CHOICES, MenuKind, TrashView};
+use crate::app::{App, CONFIRM_CHOICES, MenuKind, MenuLayout, TrashView};
 
 /// Total width of the actions menu, borders included.
 const ACTIONS_MENU_WIDTH: u16 = 60;
@@ -29,10 +29,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         None => breadcrumbs(&app.cwd),
     };
     frame.render_widget(
-        Paragraph::new(title).style(Style::new().add_modifier(Modifier::BOLD)),
+        Paragraph::new(title)
+            .style(Style::new().add_modifier(Modifier::BOLD))
+            .block(Block::new().padding(Padding::left(1))),
         header,
     );
 
+    app.body_area = body;
     if let Some(view) = app.trash.as_mut() {
         draw_trash(frame, body, view, app.highlight_color);
     } else {
@@ -78,7 +81,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         );
         frame.render_widget(Clear, popup);
         frame.render_widget(
-            Paragraph::new(format!(" {}", prompt.name.text)).block(Block::bordered().title(
+            Paragraph::new(format!(" {}", prompt.name.text)).block(popup_block().title(
                 if prompt.rename {
                     " Rename to "
                 } else {
@@ -96,20 +99,27 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         return;
     };
     let selected = app.menu.as_ref().and_then(|m| m.state.selected());
+    // The menu item shown on each line of the list; `None` for separators.
+    let mut lines: Option<Vec<Option<usize>>> = None;
     let (title, items, width): (String, Vec<ListItem>, u16) = match kind {
         MenuKind::Actions => {
             let inner = ACTIONS_MENU_WIDTH.min(body.width).saturating_sub(2) as usize;
             let mut items = Vec::new();
+            let mut indices = Vec::new();
             for (i, group) in app.action_groups().into_iter().enumerate() {
                 if i > 0 {
-                    items.push(ListItem::new("─".repeat(inner)));
+                    items.push(
+                        ListItem::new("─".repeat(inner))
+                            .style(Style::new().add_modifier(Modifier::DIM)),
+                    );
+                    indices.push(None);
                 }
-                items.extend(
-                    group
-                        .into_iter()
-                        .map(|a| ListItem::new(format!(" {}", a.label()))),
-                );
+                for action in group {
+                    items.push(ListItem::new(format!(" {}", action.label())));
+                    indices.push(Some(indices.iter().flatten().count()));
+                }
             }
+            lines = Some(indices);
             (" Actions ".to_string(), items, ACTIONS_MENU_WIDTH)
         }
         MenuKind::Bookmarks => {
@@ -222,23 +232,24 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             )
         }
     };
-    if kind == MenuKind::Actions {
+    let lines = lines.unwrap_or_else(|| (0..items.len()).map(Some).collect());
+    let (area, offset) = if kind == MenuKind::Actions {
         // The menu state indexes actions; shift it past the separators above.
-        let groups = app.action_groups();
-        let mut index = selected.unwrap_or(0);
-        let mut row = 0;
-        for group in &groups {
-            if index < group.len() {
-                break;
-            }
-            index -= group.len();
-            row += group.len() + 1;
-        }
-        let mut state = ListState::default().with_selected(Some(row + index));
-        draw_menu(frame, body, &title, items, width, &mut state);
+        let index = selected.unwrap_or(0);
+        let line = lines.iter().position(|&l| l == Some(index));
+        let mut state = ListState::default().with_selected(line);
+        let area = draw_menu(frame, body, &title, items, width, &mut state);
+        (area, state.offset())
     } else if let Some(menu) = app.menu.as_mut() {
-        draw_menu(frame, body, &title, items, width, &mut menu.state);
-    }
+        let area = draw_menu(frame, body, &title, items, width, &mut menu.state);
+        (area, menu.state.offset())
+    } else {
+        return;
+    };
+    app.menu_layout = Some(MenuLayout {
+        area,
+        rows: lines.into_iter().skip(offset).collect(),
+    });
 }
 
 /// Render the entries of the current folder.
@@ -316,6 +327,13 @@ fn draw_trash(frame: &mut Frame, body: Rect, view: &mut TrashView, highlight_col
     frame.render_stateful_widget(table, body, &mut view.state);
 }
 
+/// A bordered block for popups, with dimmed borders but not titles.
+fn popup_block() -> Block<'static> {
+    Block::bordered()
+        .border_style(Style::new().add_modifier(Modifier::DIM))
+        .title_style(Style::new().remove_modifier(Modifier::DIM))
+}
+
 /// Render a menu as a bordered popup of `width` columns centred in `area`.
 fn draw_menu(
     frame: &mut Frame,
@@ -324,16 +342,17 @@ fn draw_menu(
     items: Vec<ListItem>,
     width: u16,
     state: &mut ListState,
-) {
+) -> Rect {
     let popup = area.centered(
         Constraint::Length(width.min(area.width)),
         Constraint::Length(items.len() as u16 + 2),
     );
     let list = List::new(items)
-        .block(Block::bordered().title(title))
+        .block(popup_block().title(title))
         .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
     frame.render_widget(Clear, popup);
     frame.render_stateful_widget(list, popup, state);
+    popup
 }
 
 /// Render a path with the home directory shortened to `~`.

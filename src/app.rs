@@ -9,7 +9,8 @@ use std::{
 
 use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 use ratatui::{
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
+    layout::{Position, Rect},
     style::Color,
     widgets::{ListState, TableState},
 };
@@ -24,6 +25,9 @@ use crate::{
 
 /// Keystrokes closer together than this extend the jump-to prefix.
 const JUMP_TIMEOUT: Duration = Duration::from_millis(1000);
+
+/// Clicks on the same row closer together than this make a double-click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Copy)]
 pub enum Action {
@@ -91,6 +95,14 @@ pub const CONFIRM_CHOICES: [&str; 2] = ["No", "Yes"];
 pub struct Menu {
     pub kind: MenuKind,
     pub state: ListState,
+}
+
+/// Where a menu was last drawn, for mouse clicks.
+pub struct MenuLayout {
+    pub area: Rect,
+    /// The menu item on each row inside the border, from the top; `None`
+    /// for separators.
+    pub rows: Vec<Option<usize>>,
 }
 
 /// Entries cut or copied, waiting to be pasted.
@@ -315,6 +327,12 @@ pub struct App {
     /// `Some` while the goto prompt is open.
     pub goto: Option<GotoPrompt>,
     pub should_quit: bool,
+    /// Where the folder or trash table was last drawn, for mouse clicks.
+    pub body_area: Rect,
+    /// Where the open menu was last drawn.
+    pub menu_layout: Option<MenuLayout>,
+    /// Time and row of the last left click, to detect double-clicks.
+    last_click: Option<(Instant, usize)>,
     matcher: SkimMatcherV2,
     /// Prefix typed so far for jump-to, and when its last key arrived.
     jump: String,
@@ -347,6 +365,9 @@ impl App {
             name_prompt: None,
             goto: None,
             should_quit: false,
+            body_area: Rect::default(),
+            menu_layout: None,
+            last_click: None,
             matcher: SkimMatcherV2::default(),
             jump: String::new(),
             last_jump: None,
@@ -1036,6 +1057,83 @@ impl App {
             KeyCode::Char(' ') => view.toggle_mark(),
             KeyCode::Delete if !view.targets().is_empty() => self.run_action(Action::Purge),
             KeyCode::Char('/') => self.open_menu(MenuKind::Actions),
+            _ => {}
+        }
+    }
+
+    /// Scrolling moves the selection; a left click selects a row and a
+    /// double-click opens it; a right click selects a row and opens the
+    /// actions menu. In menus a click runs the clicked item, and a click
+    /// outside closes the menu.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let position = Position::new(mouse.column, mouse.row);
+        // Prompts only take keys.
+        if self.name_prompt.is_some() || self.goto.is_some() {
+            return;
+        }
+
+        if self.menu.is_some() {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.handle_menu_key(key(KeyCode::Up)),
+                MouseEventKind::ScrollDown => self.handle_menu_key(key(KeyCode::Down)),
+                MouseEventKind::Down(_) => {
+                    self.status = None;
+                    let Some(layout) = &self.menu_layout else {
+                        return;
+                    };
+                    if !layout.area.contains(position) {
+                        self.handle_menu_key(key(KeyCode::Esc));
+                        return;
+                    }
+                    let row = (mouse.row as usize).checked_sub(layout.area.y as usize + 1);
+                    if let Some(index) = row.and_then(|r| layout.rows.get(r).copied().flatten())
+                        && let Some(menu) = self.menu.as_mut()
+                    {
+                        menu.state.select(Some(index));
+                        self.handle_menu_key(key(KeyCode::Enter));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let up = key(KeyCode::Up);
+        let down = key(KeyCode::Down);
+        let (state, len) = match self.trash.as_mut() {
+            Some(view) => (&mut view.state, view.items.len()),
+            None => (&mut self.state, self.visible.len()),
+        };
+        let hit = self
+            .body_area
+            .contains(position)
+            .then(|| state.offset() + (mouse.row - self.body_area.y) as usize);
+        let hit = hit.filter(|&i| i < len);
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.handle_key(up),
+            MouseEventKind::ScrollDown => self.handle_key(down),
+            MouseEventKind::Down(button) => {
+                self.status = None;
+                let Some(index) = hit else {
+                    return;
+                };
+                state.select(Some(index));
+                match button {
+                    MouseButton::Left => {
+                        let now = Instant::now();
+                        let double = self.last_click.is_some_and(|(t, i)| {
+                            i == index && now.duration_since(t) <= DOUBLE_CLICK
+                        });
+                        self.last_click = if double { None } else { Some((now, index)) };
+                        if double && self.trash.is_none() {
+                            self.activate_selected();
+                        }
+                    }
+                    MouseButton::Right => self.open_menu(MenuKind::Actions),
+                    MouseButton::Middle => {}
+                }
+            }
             _ => {}
         }
     }
