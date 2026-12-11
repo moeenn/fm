@@ -26,7 +26,9 @@ impl Bookmarks {
                     .filter(|l| !l.is_empty())
                     .map(PathBuf::from)
                     .collect();
-                (Self { paths }, None)
+                let mut bookmarks = Self { paths };
+                bookmarks.sort();
+                (bookmarks, None)
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => (Self::default(), None),
             Err(err) => (Self::default(), Some(format!("{}: {err}", file.display()))),
@@ -44,8 +46,17 @@ impl Bookmarks {
     pub fn add(&mut self, path: PathBuf) -> io::Result<()> {
         if !self.contains(&path) {
             self.paths.push(path);
+            self.sort();
         }
         self.save()
+    }
+
+    /// Order by folder name, case-insensitively, then by full path.
+    fn sort(&mut self) {
+        self.paths.sort_by_cached_key(|p| {
+            let name = p.file_name().unwrap_or(p.as_os_str());
+            (name.to_string_lossy().to_lowercase(), p.clone())
+        });
     }
 
     pub fn remove(&mut self, path: &Path) -> io::Result<()> {

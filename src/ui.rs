@@ -28,19 +28,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let [main, footer] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
 
-    // The locations menu opens as a sidebar beside the folder, from the top
-    // down to the footer; the header sits above the folder only.
-    let locations = app
-        .menu
-        .as_ref()
-        .is_some_and(|m| m.kind == MenuKind::Locations);
-    let (sidebar, main) = if locations {
+    // The locations sidebar runs beside the folder, from the top down to the
+    // footer; the header sits above the folder only.
+    app.sidebar_layout = None;
+    let main = if app.show_sidebar {
         let width = locations_width(app).min(main.width / 2);
         let [sidebar, main] =
             Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)]).areas(main);
-        (sidebar, main)
+        draw_locations(frame, sidebar, app);
+        main
     } else {
-        (Rect::default(), main)
+        main
     };
     let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(main);
 
@@ -92,10 +90,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         "tab: next suggestion  right: accept suggestion  enter: go  esc: cancel"
     } else if app.trash.is_some() {
         "space: mark  ctrl+a: mark all  /: actions  del: delete permanently  esc: back"
+    } else if app.sidebar_focused && app.mode == Mode::Interactive {
+        "type: jump  enter: open  tab: folder  esc: normal mode"
+    } else if app.sidebar_focused {
+        "enter: open  tab: folder  i: interactive  l: hide locations  q: quit"
     } else if app.mode == Mode::Interactive {
-        "type: jump  space: mark  ctrl+a: mark all  /: actions  esc: normal mode"
+        "type: jump  space: mark  ctrl+a: mark all  /: actions  tab: locations  esc: normal mode"
     } else {
-        "i: interactive  space: mark  .: hidden  /: actions  l: locations  f: find  g: goto  q: quit"
+        "i: interactive  space: mark  .: hidden  /: actions  tab: locations  f: find  g: goto  q: quit"
     };
     // The active mode leads the line, with a space before whatever follows.
     let mode = Span::styled(
@@ -169,44 +171,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             lines = Some(indices);
             (" Actions ".to_string(), items, ACTIONS_MENU_WIDTH)
         }
-        MenuKind::Locations => {
-            let (bookmarks, devices) = location_labels(app);
-            // Inside the right border.
-            let inner = sidebar.width.saturating_sub(1) as usize;
-            let first_device = bookmarks.len();
-            let mut items: Vec<ListItem> = bookmarks.into_iter().map(ListItem::new).collect();
-            let mut indices: Vec<Option<usize>> = (0..items.len()).map(Some).collect();
-            if !items.is_empty() && !devices.is_empty() {
-                items.push(separator(inner));
-                indices.push(None);
-            }
-            for (i, ((name, size), device)) in devices.into_iter().zip(app.devices()).enumerate() {
-                let index = first_device + i;
-                let gap = inner
-                    .saturating_sub(name.chars().count() + size.chars().count() + 1)
-                    .max(2);
-                let dim = Style::new().add_modifier(Modifier::DIM);
-                // Selected items keep default colours so the inverted highlight is consistent.
-                let size_style = if selected == Some(index) {
-                    Style::new()
-                } else {
-                    dim
-                };
-                let label = Line::from(vec![
-                    Span::raw(format!("{name}{}", " ".repeat(gap))),
-                    Span::styled(size.to_string(), size_style),
-                    Span::raw(" "),
-                ]);
-                items.push(if device.is_mounted() || selected == Some(index) {
-                    ListItem::new(label)
-                } else {
-                    ListItem::new(label).style(dim)
-                });
-                indices.push(Some(index));
-            }
-            lines = Some(indices);
-            (" Locations ".to_string(), items, sidebar.width)
-        }
         MenuKind::ConfirmUnmount => {
             let name = app
                 .pending_unmount
@@ -271,11 +235,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let index = selected.unwrap_or(0);
         let line = lines.iter().position(|&l| l == Some(index));
         let mut state = ListState::default().with_selected(line);
-        let area = if kind == MenuKind::Locations {
-            draw_sidebar(frame, sidebar, &title, items, &mut state)
-        } else {
-            draw_menu(frame, body, &title, items, width, &mut state)
-        };
+        let area = draw_menu(frame, body, &title, items, width, &mut state);
         (area, state.offset())
     } else if let Some(menu) = app.menu.as_mut() {
         let area = draw_menu(frame, body, &title, items, width, &mut menu.state);
@@ -414,28 +374,64 @@ fn draw_menu(
     popup
 }
 
-/// Render the locations menu as a sidebar filling `area`, bordered only on
-/// its right side.
-fn draw_sidebar(
-    frame: &mut Frame,
-    area: Rect,
-    title: &str,
-    items: Vec<ListItem>,
-    state: &mut ListState,
-) -> Rect {
+/// Render the locations sidebar filling `area`, bordered only on its right
+/// side. The selection is highlighted only while the sidebar has focus.
+fn draw_locations(frame: &mut Frame, area: Rect, app: &mut App) {
+    let selected = app.sidebar_state.selected().filter(|_| app.sidebar_focused);
+    let (bookmarks, devices) = location_labels(app);
+    // Inside the right border.
+    let inner = area.width.saturating_sub(1) as usize;
+    let first_device = bookmarks.len();
+    let mut items: Vec<ListItem> = bookmarks.into_iter().map(ListItem::new).collect();
+    let mut lines: Vec<Option<usize>> = (0..items.len()).map(Some).collect();
+    if !items.is_empty() && !devices.is_empty() {
+        items.push(separator(inner));
+        lines.push(None);
+    }
+    for (i, ((name, size), device)) in devices.into_iter().zip(app.devices()).enumerate() {
+        let index = first_device + i;
+        let gap = inner
+            .saturating_sub(name.chars().count() + size.chars().count() + 1)
+            .max(2);
+        let dim = Style::new().add_modifier(Modifier::DIM);
+        // Selected items keep default colours so the inverted highlight is consistent.
+        let size_style = if selected == Some(index) {
+            Style::new()
+        } else {
+            dim
+        };
+        let label = Line::from(vec![
+            Span::raw(format!("{name}{}", " ".repeat(gap))),
+            Span::styled(size.to_string(), size_style),
+            Span::raw(" "),
+        ]);
+        items.push(if device.is_mounted() || selected == Some(index) {
+            ListItem::new(label)
+        } else {
+            ListItem::new(label).style(dim)
+        });
+        lines.push(Some(index));
+    }
+
+    // The sidebar state indexes locations; shift it past the separator.
+    let line = selected.and_then(|index| lines.iter().position(|&l| l == Some(index)));
+    let mut state = ListState::default().with_selected(line);
     let block = Block::new()
         .borders(Borders::RIGHT)
         .border_style(BORDER)
         .title_style(Style::new().add_modifier(Modifier::DIM))
-        .title(title);
+        .title(" Locations ");
     let list = List::new(items)
         .block(block)
         .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-    frame.render_stateful_widget(list, area, state);
-    area
+    frame.render_stateful_widget(list, area, &mut state);
+    app.sidebar_layout = Some(MenuLayout {
+        area,
+        rows: lines.into_iter().skip(state.offset()).collect(),
+    });
 }
 
-/// Labels of the locations menu: bookmarks by folder name, and devices as a
+/// Labels of the locations sidebar: bookmarks by folder name, and devices as a
 /// name with its size.
 fn location_labels(app: &App) -> (Vec<String>, Vec<(String, &str)>) {
     let bookmarks = app

@@ -95,8 +95,6 @@ impl Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
     Actions,
-    /// Bookmarks, then devices.
-    Locations,
     /// Yes/No prompt before unmounting `App::pending_unmount`.
     ConfirmUnmount,
     /// Yes/No prompt before trashing `App::pending_delete`.
@@ -329,8 +327,14 @@ pub struct App {
     /// `Some` while a popup menu is open.
     pub menu: Option<Menu>,
     bookmarks: Bookmarks,
-    /// Removable devices, as listed when the locations menu was last opened.
+    /// Removable devices, as listed when the locations sidebar last took focus.
     devices: Vec<Device>,
+    /// Whether the locations sidebar is shown.
+    pub show_sidebar: bool,
+    /// Whether keys go to the locations sidebar rather than the folder.
+    pub sidebar_focused: bool,
+    /// Selected location: an index into bookmarks, then devices.
+    pub sidebar_state: ListState,
     /// Device awaiting confirmation in the `ConfirmUnmount` menu.
     pub pending_unmount: Option<Device>,
     /// Entries awaiting confirmation in the `ConfirmDelete` menu.
@@ -352,6 +356,8 @@ pub struct App {
     pub body_area: Rect,
     /// Where the open menu was last drawn.
     pub menu_layout: Option<MenuLayout>,
+    /// Where the locations sidebar was last drawn.
+    pub sidebar_layout: Option<MenuLayout>,
     /// Where each breadcrumb of the header was last drawn, and the folder it
     /// leads to.
     pub crumbs: Vec<(Rect, PathBuf)>,
@@ -380,6 +386,9 @@ impl App {
             menu: None,
             bookmarks,
             devices: Vec::new(),
+            show_sidebar: true,
+            sidebar_focused: false,
+            sidebar_state: ListState::default().with_selected(Some(0)),
             pending_unmount: None,
             pending_delete: Vec::new(),
             trash: None,
@@ -392,6 +401,7 @@ impl App {
             should_quit: false,
             body_area: Rect::default(),
             menu_layout: None,
+            sidebar_layout: None,
             crumbs: Vec::new(),
             last_click: None,
             matcher: SkimMatcherV2::default(),
@@ -399,6 +409,7 @@ impl App {
             last_jump: None,
         };
         app.change_dir(home, None);
+        app.refresh_devices();
         if let Some(err) = config_error.or(bookmarks_error) {
             app.status = Some(err);
         }
@@ -636,27 +647,107 @@ impl App {
         &self.devices
     }
 
-    /// Number of entries in the locations menu: bookmarks, then devices.
+    /// Number of entries in the locations sidebar: bookmarks, then devices.
     fn locations_len(&self) -> usize {
         self.bookmarks.paths().len() + self.devices.len()
     }
 
-    fn open_menu(&mut self, kind: MenuKind) {
-        if kind == MenuKind::Locations {
-            // Bookmarks are still offered when devices can't be listed.
-            match devices::list() {
-                Ok(list) => self.devices = list,
-                Err(err) => {
-                    self.devices.clear();
-                    self.status = Some(format!("failed to list devices: {err}"));
-                }
-            }
-            if self.locations_len() == 0 {
-                self.status
-                    .get_or_insert_with(|| "no bookmarks or devices".to_string());
-                return;
+    /// Re-list removable devices. Bookmarks are still offered when devices
+    /// can't be listed.
+    fn refresh_devices(&mut self) {
+        match devices::list() {
+            Ok(list) => self.devices = list,
+            Err(err) => {
+                self.devices.clear();
+                self.status = Some(format!("failed to list devices: {err}"));
             }
         }
+        self.clamp_sidebar();
+    }
+
+    /// Keep the sidebar selection on a location after the list shrinks.
+    fn clamp_sidebar(&mut self) {
+        let last = self.locations_len().saturating_sub(1);
+        let index = self.sidebar_state.selected().unwrap_or(0).min(last);
+        self.sidebar_state.select(Some(index));
+    }
+
+    /// Move focus to the sidebar, refreshing its devices, or back to the folder.
+    fn toggle_focus(&mut self) {
+        self.sidebar_focused = !self.sidebar_focused;
+        if self.sidebar_focused {
+            self.refresh_devices();
+        }
+    }
+
+    /// Hide the sidebar, or show and focus it.
+    fn toggle_sidebar(&mut self) {
+        self.show_sidebar = !self.show_sidebar;
+        self.sidebar_focused = false;
+        if self.show_sidebar {
+            self.toggle_focus();
+        }
+    }
+
+    /// Open the selected location: change to a bookmark, with focus back on
+    /// the folder, or mount or unmount a device.
+    fn open_location(&mut self) {
+        let Some(index) = self.sidebar_state.selected() else {
+            return;
+        };
+        match self.bookmarks.paths().get(index) {
+            Some(path) => {
+                self.trash = None;
+                self.sidebar_focused = false;
+                self.change_dir(path.clone(), None);
+            }
+            None => {
+                if let Some(device) = self.devices.get(index - self.bookmarks.paths().len()) {
+                    self.toggle_mount(device.clone());
+                }
+            }
+        }
+    }
+
+    /// Select the first location whose name starts with the jump-to prefix.
+    fn sidebar_jump(&mut self, c: char) {
+        let prefix = self.jump_prefix(c);
+        let found = self
+            .bookmarks
+            .paths()
+            .iter()
+            .map(|p| bookmark_name(p))
+            .chain(self.devices.iter().map(|d| d.name().to_string()))
+            .position(|name| name.to_lowercase().starts_with(&prefix));
+        if found.is_some() {
+            self.sidebar_state.select(found);
+        }
+    }
+
+    fn move_sidebar_selection(&mut self, delta: isize) {
+        let len = self.locations_len();
+        if len == 0 {
+            return;
+        }
+        let current = self.sidebar_state.selected().unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, len as isize - 1) as usize;
+        self.sidebar_state.select(Some(next));
+    }
+
+    fn handle_sidebar_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc => self.sidebar_focused = false,
+            KeyCode::Up => self.move_sidebar_selection(-1),
+            KeyCode::Down => self.move_sidebar_selection(1),
+            KeyCode::Home => self.move_sidebar_selection(isize::MIN / 2),
+            KeyCode::End => self.move_sidebar_selection(isize::MAX / 2),
+            KeyCode::Enter | KeyCode::Right => self.open_location(),
+            KeyCode::Char('/') => self.open_menu(MenuKind::Actions),
+            _ => {}
+        }
+    }
+
+    fn open_menu(&mut self, kind: MenuKind) {
         self.menu = Some(Menu {
             kind,
             state: ListState::default().with_selected(Some(0)),
@@ -684,6 +775,7 @@ impl App {
     }
 
     fn open_search(&mut self) {
+        self.sidebar_focused = false;
         self.search = Some(String::new());
         self.refresh_visible(None);
     }
@@ -730,7 +822,7 @@ impl App {
             }
             Action::Find => self.open_search(),
             Action::Goto => self.goto = Some(GotoPrompt::new(String::new(), &self.cwd)),
-            Action::Locations => self.open_menu(MenuKind::Locations),
+            Action::Locations => self.toggle_sidebar(),
             Action::Trash => self.open_trash(),
             Action::Bookmark => {
                 let result = self.bookmarks.add(self.cwd.clone());
@@ -949,6 +1041,7 @@ impl App {
     }
 
     fn report_bookmark_save(&mut self, result: io::Result<()>, done: &str) {
+        self.clamp_sidebar();
         self.status = Some(match result {
             Ok(()) => format!("{done} {}", self.cwd.display()),
             Err(err) => format!("failed to save bookmarks: {err}"),
@@ -962,10 +1055,12 @@ impl App {
             self.open_menu(MenuKind::ConfirmUnmount);
             return;
         }
-        self.status = Some(match devices::mount(&device) {
+        let message = match devices::mount(&device) {
             Ok(message) => message,
             Err(err) => format!("failed to mount {}: {err}", device.name()),
-        });
+        };
+        self.refresh_devices();
+        self.status = Some(message);
     }
 
     fn unmount(&mut self, device: Device) {
@@ -982,6 +1077,9 @@ impl App {
             }
             Err(err) => self.status = Some(format!("failed to unmount {}: {err}", device.name())),
         }
+        let status = self.status.take();
+        self.refresh_devices();
+        self.status = status.or(self.status.take());
     }
 
     fn handle_menu_key(&mut self, key: KeyEvent) {
@@ -990,7 +1088,6 @@ impl App {
         };
         let len = match kind {
             MenuKind::Actions => self.actions().len(),
-            MenuKind::Locations => self.locations_len(),
             MenuKind::ConfirmUnmount
             | MenuKind::ConfirmDelete
             | MenuKind::ConfirmPurge
@@ -1018,13 +1115,6 @@ impl App {
                 self.menu = None;
                 match kind {
                     MenuKind::Actions => self.run_action(self.actions()[index]),
-                    MenuKind::Locations => match self.bookmarks.paths().get(index) {
-                        Some(path) => self.change_dir(path.clone(), None),
-                        None => {
-                            let device = &self.devices[index - self.bookmarks.paths().len()];
-                            self.toggle_mount(device.clone());
-                        }
-                    },
                     MenuKind::ConfirmUnmount => {
                         if let Some(device) = self.pending_unmount.take()
                             && CONFIRM_CHOICES[index] == "Yes"
@@ -1049,19 +1139,6 @@ impl App {
                             self.empty_trash();
                         }
                     }
-                }
-            }
-            KeyCode::Char(c) if kind == MenuKind::Locations && is_jump_key(c, key.modifiers) => {
-                let prefix = self.jump_prefix(c);
-                let found = self
-                    .bookmarks
-                    .paths()
-                    .iter()
-                    .map(|p| bookmark_name(p))
-                    .chain(self.devices.iter().map(|d| d.name().to_string()))
-                    .position(|name| name.to_lowercase().starts_with(&prefix));
-                if let (Some(index), Some(menu)) = (found, self.menu.as_mut()) {
-                    menu.state.select(Some(index));
                 }
             }
             _ => {}
@@ -1095,8 +1172,9 @@ impl App {
 
     /// Scrolling moves the selection; a left click selects a row and a
     /// double-click opens it; a right click selects a row and opens the
-    /// actions menu. A click on a breadcrumb opens its folder. In menus a
-    /// click runs the clicked item, and a click outside closes the menu.
+    /// actions menu. A click on a breadcrumb opens its folder, and a click on
+    /// a location opens it. In menus a click runs the clicked item, and a
+    /// click outside closes the menu.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let position = Position::new(mouse.column, mouse.row);
@@ -1147,8 +1225,27 @@ impl App {
             return;
         }
 
-        let up = key(KeyCode::Up);
-        let down = key(KeyCode::Down);
+        if let Some(layout) = &self.sidebar_layout
+            && layout.area.contains(position)
+        {
+            let row = (mouse.row as usize).checked_sub(layout.area.y as usize + 1);
+            let index = row.and_then(|r| layout.rows.get(r).copied().flatten());
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.move_sidebar_selection(-1),
+                MouseEventKind::ScrollDown => self.move_sidebar_selection(1),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.status = None;
+                    self.sidebar_focused = true;
+                    if index.is_some() {
+                        self.sidebar_state.select(index);
+                        self.open_location();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         let (state, len) = match self.trash.as_mut() {
             Some(view) => (&mut view.state, view.items.len()),
             None => (&mut self.state, self.visible.len()),
@@ -1159,10 +1256,11 @@ impl App {
             .then(|| state.offset() + (mouse.row - self.body_area.y) as usize);
         let hit = hit.filter(|&i| i < len);
         match mouse.kind {
-            MouseEventKind::ScrollUp => self.handle_key(up),
-            MouseEventKind::ScrollDown => self.handle_key(down),
+            MouseEventKind::ScrollUp => _ = step(state, len, -1),
+            MouseEventKind::ScrollDown => _ = step(state, len, 1),
             MouseEventKind::Down(button) => {
                 self.status = None;
+                self.sidebar_focused = false;
                 let Some(index) = hit else {
                     return;
                 };
@@ -1208,7 +1306,13 @@ impl App {
             return;
         }
 
-        if self.trash.is_some() {
+        // The search bar keeps focus on the folder while it is open.
+        if key.code == KeyCode::Tab && self.show_sidebar && self.search.is_none() {
+            self.toggle_focus();
+            return;
+        }
+
+        if self.trash.is_some() && !self.sidebar_focused {
             self.handle_trash_key(key);
             return;
         }
@@ -1248,9 +1352,14 @@ impl App {
             (Mode::Interactive, KeyCode::Char(c))
                 if plain && (c.is_alphanumeric() || c == '.' || c == '-') =>
             {
-                self.jump_to(c)
+                if self.sidebar_focused {
+                    self.sidebar_jump(c)
+                } else {
+                    self.jump_to(c)
+                }
             }
             (Mode::Normal, KeyCode::Char(c)) if plain && self.handle_shortcut(c) => {}
+            (_, code) if self.sidebar_focused => self.handle_sidebar_key(code),
             (_, code) => self.handle_folder_key(code, key.modifiers),
         }
     }
@@ -1308,11 +1417,6 @@ impl App {
             _ => {}
         }
     }
-}
-
-/// Whether `c` should extend the jump-to prefix rather than act as a shortcut.
-fn is_jump_key(c: char, modifiers: KeyModifiers) -> bool {
-    c.is_alphanumeric() && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 /// Move the selection of a table with `len` rows by `delta`, staying in
