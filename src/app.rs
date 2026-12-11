@@ -29,7 +29,7 @@ const JUMP_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Clicks on the same row closer together than this make a double-click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Paste,
     Cut,
@@ -39,7 +39,7 @@ pub enum Action {
     Rename,
     Find,
     Goto,
-    Devices,
+    Locations,
     Trash,
     Bookmark,
     RemoveBookmark,
@@ -62,7 +62,7 @@ impl Action {
             Action::Rename => "Rename",
             Action::Find => "Find",
             Action::Goto => "Goto",
-            Action::Devices => "Devices",
+            Action::Locations => "Locations",
             Action::Trash => "Trash",
             Action::Bookmark => "Add Bookmark",
             Action::RemoveBookmark => "Remove bookmark",
@@ -74,11 +74,29 @@ impl Action {
     }
 }
 
+/// How letter keys are read in the folder view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Letters are shortcuts.
+    Normal,
+    /// Letters jump to the first entry starting with what was typed.
+    Interactive,
+}
+
+impl Mode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Normal => "NORMAL",
+            Mode::Interactive => "INTERACTIVE",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
     Actions,
-    Bookmarks,
-    Devices,
+    /// Bookmarks, then devices.
+    Locations,
     /// Yes/No prompt before unmounting `App::pending_unmount`.
     ConfirmUnmount,
     /// Yes/No prompt before trashing `App::pending_delete`.
@@ -303,6 +321,7 @@ pub struct App {
     /// Indices into `entries` currently shown, in display order.
     pub visible: Vec<usize>,
     pub state: TableState,
+    pub mode: Mode,
     pub show_hidden: bool,
     /// `Some` while the search bar is open.
     pub search: Option<String>,
@@ -310,7 +329,7 @@ pub struct App {
     /// `Some` while a popup menu is open.
     pub menu: Option<Menu>,
     bookmarks: Bookmarks,
-    /// Removable devices, as listed when the devices menu was last opened.
+    /// Removable devices, as listed when the locations menu was last opened.
     devices: Vec<Device>,
     /// Device awaiting confirmation in the `ConfirmUnmount` menu.
     pub pending_unmount: Option<Device>,
@@ -333,6 +352,9 @@ pub struct App {
     pub body_area: Rect,
     /// Where the open menu was last drawn.
     pub menu_layout: Option<MenuLayout>,
+    /// Where each breadcrumb of the header was last drawn, and the folder it
+    /// leads to.
+    pub crumbs: Vec<(Rect, PathBuf)>,
     /// Time and row of the last left click, to detect double-clicks.
     last_click: Option<(Instant, usize)>,
     matcher: SkimMatcherV2,
@@ -351,6 +373,7 @@ impl App {
             entries: Vec::new(),
             visible: Vec::new(),
             state: TableState::default(),
+            mode: Mode::Normal,
             show_hidden: config.show_hidden,
             search: None,
             status: None,
@@ -369,6 +392,7 @@ impl App {
             should_quit: false,
             body_area: Rect::default(),
             menu_layout: None,
+            crumbs: Vec::new(),
             last_click: None,
             matcher: SkimMatcherV2::default(),
             jump: String::new(),
@@ -590,7 +614,7 @@ impl App {
             clipboard,
             edit,
             vec![Action::Find, Action::Goto],
-            vec![Action::Devices, Action::Trash],
+            vec![Action::Locations, Action::Trash],
             vec![bookmark],
             vec![Action::Quit],
         ]
@@ -612,22 +636,25 @@ impl App {
         &self.devices
     }
 
+    /// Number of entries in the locations menu: bookmarks, then devices.
+    fn locations_len(&self) -> usize {
+        self.bookmarks.paths().len() + self.devices.len()
+    }
+
     fn open_menu(&mut self, kind: MenuKind) {
-        if kind == MenuKind::Bookmarks && self.bookmarks.paths().is_empty() {
-            self.status = Some("no bookmarks".to_string());
-            return;
-        }
-        if kind == MenuKind::Devices {
+        if kind == MenuKind::Locations {
+            // Bookmarks are still offered when devices can't be listed.
             match devices::list() {
-                Ok(list) if list.is_empty() => {
-                    self.status = Some("no removable devices".to_string());
-                    return;
-                }
                 Ok(list) => self.devices = list,
                 Err(err) => {
+                    self.devices.clear();
                     self.status = Some(format!("failed to list devices: {err}"));
-                    return;
                 }
+            }
+            if self.locations_len() == 0 {
+                self.status
+                    .get_or_insert_with(|| "no bookmarks or devices".to_string());
+                return;
             }
         }
         self.menu = Some(Menu {
@@ -703,7 +730,7 @@ impl App {
             }
             Action::Find => self.open_search(),
             Action::Goto => self.goto = Some(GotoPrompt::new(String::new(), &self.cwd)),
-            Action::Devices => self.open_menu(MenuKind::Devices),
+            Action::Locations => self.open_menu(MenuKind::Locations),
             Action::Trash => self.open_trash(),
             Action::Bookmark => {
                 let result = self.bookmarks.add(self.cwd.clone());
@@ -963,8 +990,7 @@ impl App {
         };
         let len = match kind {
             MenuKind::Actions => self.actions().len(),
-            MenuKind::Bookmarks => self.bookmarks.paths().len(),
-            MenuKind::Devices => self.devices.len(),
+            MenuKind::Locations => self.locations_len(),
             MenuKind::ConfirmUnmount
             | MenuKind::ConfirmDelete
             | MenuKind::ConfirmPurge
@@ -981,7 +1007,7 @@ impl App {
                 self.pending_purge.clear();
             }
             KeyCode::Up => menu.state.select_previous(),
-            // Clamped here because the actions menu is drawn from a copy of
+            // Clamped here because menus with separators are drawn from a copy of
             // this state, which ratatui would otherwise clamp when rendering.
             KeyCode::Down if len > 0 => {
                 let next = menu.state.selected().map_or(0, |i| (i + 1).min(len - 1));
@@ -992,11 +1018,13 @@ impl App {
                 self.menu = None;
                 match kind {
                     MenuKind::Actions => self.run_action(self.actions()[index]),
-                    MenuKind::Bookmarks => {
-                        let path = self.bookmarks.paths()[index].clone();
-                        self.change_dir(path, None);
-                    }
-                    MenuKind::Devices => self.toggle_mount(self.devices[index].clone()),
+                    MenuKind::Locations => match self.bookmarks.paths().get(index) {
+                        Some(path) => self.change_dir(path.clone(), None),
+                        None => {
+                            let device = &self.devices[index - self.bookmarks.paths().len()];
+                            self.toggle_mount(device.clone());
+                        }
+                    },
                     MenuKind::ConfirmUnmount => {
                         if let Some(device) = self.pending_unmount.take()
                             && CONFIRM_CHOICES[index] == "Yes"
@@ -1023,13 +1051,15 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char(c) if kind == MenuKind::Bookmarks && is_jump_key(c, key.modifiers) => {
+            KeyCode::Char(c) if kind == MenuKind::Locations && is_jump_key(c, key.modifiers) => {
                 let prefix = self.jump_prefix(c);
                 let found = self
                     .bookmarks
                     .paths()
                     .iter()
-                    .position(|p| bookmark_name(p).to_lowercase().starts_with(&prefix));
+                    .map(|p| bookmark_name(p))
+                    .chain(self.devices.iter().map(|d| d.name().to_string()))
+                    .position(|name| name.to_lowercase().starts_with(&prefix));
                 if let (Some(index), Some(menu)) = (found, self.menu.as_mut()) {
                     menu.state.select(Some(index));
                 }
@@ -1065,8 +1095,8 @@ impl App {
 
     /// Scrolling moves the selection; a left click selects a row and a
     /// double-click opens it; a right click selects a row and opens the
-    /// actions menu. In menus a click runs the clicked item, and a click
-    /// outside closes the menu.
+    /// actions menu. A click on a breadcrumb opens its folder. In menus a
+    /// click runs the clicked item, and a click outside closes the menu.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let position = Position::new(mouse.column, mouse.row);
@@ -1098,6 +1128,22 @@ impl App {
                 }
                 _ => {}
             }
+            return;
+        }
+
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some((_, dir)) = self.crumbs.iter().find(|(area, _)| area.contains(position))
+        {
+            self.status = None;
+            let dir = dir.clone();
+            // Select the folder on the way back to where we were.
+            let select = self
+                .cwd
+                .strip_prefix(&dir)
+                .ok()
+                .and_then(|rest| rest.components().next())
+                .map(|c| c.as_os_str().to_string_lossy().into_owned());
+            self.change_dir(dir, select.as_deref());
             return;
         }
 
@@ -1194,24 +1240,59 @@ impl App {
             return;
         }
 
-        match key.code {
-            KeyCode::Esc => self.should_quit = true,
-            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.open_menu(MenuKind::Bookmarks)
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match (self.mode, key.code) {
+            (Mode::Interactive, KeyCode::Esc) => self.mode = Mode::Normal,
+            (Mode::Interactive, KeyCode::Char(c))
+                if plain && (c.is_alphanumeric() || c == '.' || c == '-') =>
+            {
+                self.jump_to(c)
             }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.open_menu(MenuKind::Devices)
-            }
-            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.toggle_mark_all()
-            }
-            KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            (Mode::Normal, KeyCode::Char(c)) if plain && self.handle_shortcut(c) => {}
+            (_, code) => self.handle_folder_key(code, key.modifiers),
+        }
+    }
+
+    /// Run the normal-mode shortcut bound to `c`; returns whether there is one.
+    fn handle_shortcut(&mut self, c: char) -> bool {
+        match c {
+            'q' => self.should_quit = true,
+            'i' => self.mode = Mode::Interactive,
+            '.' => {
                 self.show_hidden = !self.show_hidden;
                 let current = self.selected().map(|e| e.name.clone());
                 self.refresh_visible(current.as_deref());
             }
-            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => self.extend_mark(-1),
-            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => self.extend_mark(1),
+            'l' => self.run_action(Action::Locations),
+            'f' => self.run_action(Action::Find),
+            'g' => self.run_action(Action::Goto),
+            't' => self.run_action(Action::Trash),
+            'b' => self.run_offered(Action::Bookmark),
+            'x' => self.run_offered(Action::Cut),
+            'c' => self.run_offered(Action::Copy),
+            'p' => self.run_offered(Action::Paste),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Run `action` if the actions menu currently offers it.
+    fn run_offered(&mut self, action: Action) {
+        if self.actions().contains(&action) {
+            self.run_action(action);
+        }
+    }
+
+    /// Keys of the folder view shared by both modes.
+    fn handle_folder_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        match code {
+            KeyCode::Char('a') if modifiers.contains(KeyModifiers::CONTROL) => {
+                self.toggle_mark_all()
+            }
+            KeyCode::Up if modifiers.contains(KeyModifiers::SHIFT) => self.extend_mark(-1),
+            KeyCode::Down if modifiers.contains(KeyModifiers::SHIFT) => self.extend_mark(1),
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
             KeyCode::PageUp => self.move_selection(-10),
@@ -1220,10 +1301,9 @@ impl App {
             KeyCode::End => self.move_selection(isize::MAX / 2),
             KeyCode::Enter | KeyCode::Right => self.activate_selected(),
             KeyCode::Backspace | KeyCode::Left => self.go_parent(),
-            KeyCode::Char(c) if is_jump_key(c, key.modifiers) => self.jump_to(c),
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Delete if !self.targets().is_empty() => self.run_action(Action::Delete),
-            KeyCode::F(2) if self.marked.is_empty() => self.run_action(Action::Rename),
+            KeyCode::F(2) => self.run_offered(Action::Rename),
             KeyCode::Char('/') => self.open_menu(MenuKind::Actions),
             _ => {}
         }
@@ -1273,8 +1353,9 @@ fn count(n: usize) -> String {
     format!("{n} item{}", if n == 1 { "" } else { "s" })
 }
 
-/// The name a bookmark is matched by: its folder name, or the whole path for `/`.
-fn bookmark_name(path: &Path) -> String {
+/// The name a bookmark is shown and matched by: its folder name, or the
+/// whole path for `/`.
+pub fn bookmark_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
