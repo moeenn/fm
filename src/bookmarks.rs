@@ -6,7 +6,7 @@ use std::{
 use crate::config::xdg_dir;
 
 /// Bookmarked folders, persisted one path per line in
-/// `$XDG_DATA_HOME/fm/bookmarks`.
+/// `$XDG_CONFIG_HOME/fm/bookmarks`.
 #[derive(Debug, Default)]
 pub struct Bookmarks {
     paths: Vec<PathBuf>,
@@ -79,5 +79,5 @@ impl Bookmarks {
 }
 
 fn file() -> Option<PathBuf> {
-    xdg_dir("XDG_DATA_HOME", ".local/share").map(|dir| dir.join("fm/bookmarks"))
+    xdg_dir("XDG_CONFIG_HOME", ".config").map(|dir| dir.join("fm/bookmarks"))
 }

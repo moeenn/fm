@@ -7,8 +7,6 @@ edition = "2024"
 fuzzy-matcher = { version = "0.3.7", features = ["compact"] }
 open = "5.4.5"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
-serde = { version = "1.0.229", features = ["derive"] }
-toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }
 
 [profile.release]
 opt-level = "s"

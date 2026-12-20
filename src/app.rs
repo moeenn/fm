@@ -371,7 +371,7 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
-        let (config, config_error) = Config::load();
+        let config = Config::default();
         let (bookmarks, bookmarks_error) = Bookmarks::load();
         let home = env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let mut app = App {
@@ -410,7 +410,7 @@ impl App {
         };
         app.change_dir(home, None);
         app.refresh_devices();
-        if let Some(err) = config_error.or(bookmarks_error) {
+        if let Some(err) = bookmarks_error {
             app.status = Some(err);
         }
         app
