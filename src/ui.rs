@@ -20,9 +20,17 @@ use crate::app::{App, CONFIRM_CHOICES, MenuKind, MenuLayout, Mode, TrashView, bo
 /// Total width of the actions menu, borders included.
 const ACTIONS_MENU_WIDTH: u16 = 60;
 
+/// Colour of borders and separators, and behind selected rows.
+const BORDER_COLOR: Color = Color::DarkGray;
+
 /// Borders and separators: dark grey, dimmed further, to recede more than
 /// dimmed text.
-const BORDER: Style = Style::new().fg(Color::DarkGray).add_modifier(Modifier::DIM);
+const BORDER: Style = Style::new().fg(BORDER_COLOR).add_modifier(Modifier::DIM);
+
+/// Selected rows of tables, menus and the sidebar: the border colour behind
+/// normal-coloured text. Only the background is set, so marked rows keep
+/// their colour when selected.
+const SELECTION: Style = Style::new().bg(BORDER_COLOR);
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [main, footer] =
@@ -256,7 +264,7 @@ fn draw_entries(frame: &mut Frame, body: Rect, app: &mut App) {
     let rows = range.map(|i| {
         let entry = app.entry(i);
         let size = entry.size.map(human_size).unwrap_or_default();
-        // Dimming the selected row's size would muddy the inverted highlight.
+        // Dimming the selected row's size would muddy the highlight.
         let size_style = if selected == Some(i) {
             Style::new()
         } else {
@@ -266,14 +274,14 @@ fn draw_entries(frame: &mut Frame, body: Rect, app: &mut App) {
             Cell::from(format!(" {}", entry.display_name())),
             Cell::from(Line::styled(format!("{size} "), size_style).right_aligned()),
         ]);
-        // Marked rows keep their colour when selected, so the inverted highlight shows it.
+        // Marked rows keep their colour when selected, so the highlight shows it.
         if app.is_marked(entry) {
             row.style(
                 Style::new()
                     .fg(app.highlight_color)
                     .add_modifier(Modifier::BOLD),
             )
-        // Selected rows keep default colours so the inverted highlight is consistent.
+        // Selected rows keep default colours so the highlight is consistent.
         } else if entry.is_hidden() && selected != Some(i) {
             row.style(Style::new().add_modifier(Modifier::DIM))
         } else {
@@ -282,7 +290,7 @@ fn draw_entries(frame: &mut Frame, body: Rect, app: &mut App) {
     });
     let table = Table::new(rows, [Constraint::Fill(1), Constraint::Length(11)])
         .column_spacing(1)
-        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        .row_highlight_style(SELECTION);
     frame.render_stateful_widget(table, body, &mut state);
 }
 
@@ -298,7 +306,7 @@ fn draw_trash(frame: &mut Frame, body: Rect, view: &mut TrashView, highlight_col
     let selected = view.state.selected();
     let (range, mut state) = scroll(&mut view.state, view.items.len(), body.height);
     let rows = range.map(|i| (i, &view.items[i])).map(|(i, item)| {
-        // Dimming the selected row's details would muddy the inverted highlight.
+        // Dimming the selected row's details would muddy the highlight.
         let detail_style = if selected == Some(i) {
             Style::new()
         } else {
@@ -309,7 +317,7 @@ fn draw_trash(frame: &mut Frame, body: Rect, view: &mut TrashView, highlight_col
             Cell::from(format!(" {}", item.display_name())),
             Cell::from(Span::styled(folder, detail_style)),
         ]);
-        // Marked rows keep their colour when selected, so the inverted highlight shows it.
+        // Marked rows keep their colour when selected, so the highlight shows it.
         if view.is_marked(item) {
             row.style(
                 Style::new()
@@ -322,7 +330,7 @@ fn draw_trash(frame: &mut Frame, body: Rect, view: &mut TrashView, highlight_col
     });
     let table = Table::new(rows, [Constraint::Fill(1), Constraint::Fill(1)])
         .column_spacing(2)
-        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        .row_highlight_style(SELECTION);
     frame.render_stateful_widget(table, body, &mut state);
 }
 
@@ -368,16 +376,17 @@ fn draw_menu(
     );
     let list = List::new(items)
         .block(popup_block().title(title))
-        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        .highlight_style(SELECTION);
     frame.render_widget(Clear, popup);
     frame.render_stateful_widget(list, popup, state);
     popup
 }
 
 /// Render the locations sidebar filling `area`, bordered only on its right
-/// side. The selection is highlighted only while the sidebar has focus.
+/// side. The selection is highlighted while the sidebar has focus, and the
+/// opened location otherwise.
 fn draw_locations(frame: &mut Frame, area: Rect, app: &mut App) {
-    let selected = app.sidebar_state.selected().filter(|_| app.sidebar_focused);
+    let selected = app.highlighted_location();
     let (bookmarks, devices) = location_labels(app);
     // Inside the right border.
     let inner = area.width.saturating_sub(1) as usize;
@@ -394,7 +403,7 @@ fn draw_locations(frame: &mut Frame, area: Rect, app: &mut App) {
             .saturating_sub(name.chars().count() + size.chars().count() + 1)
             .max(2);
         let dim = Style::new().add_modifier(Modifier::DIM);
-        // Selected items keep default colours so the inverted highlight is consistent.
+        // Selected items keep default colours so the highlight is consistent.
         let size_style = if selected == Some(index) {
             Style::new()
         } else {
@@ -421,9 +430,7 @@ fn draw_locations(frame: &mut Frame, area: Rect, app: &mut App) {
         .border_style(BORDER)
         .title_style(Style::new().add_modifier(Modifier::DIM))
         .title(" Locations ");
-    let list = List::new(items)
-        .block(block)
-        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    let list = List::new(items).block(block).highlight_style(SELECTION);
     frame.render_stateful_widget(list, area, &mut state);
     app.sidebar_layout = Some(MenuLayout {
         area,

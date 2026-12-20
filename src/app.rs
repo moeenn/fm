@@ -43,6 +43,8 @@ pub enum Action {
     Trash,
     Bookmark,
     RemoveBookmark,
+    /// Unmount the highlighted device.
+    Unmount,
     /// Put the targeted trash items back.
     Restore,
     /// Delete the targeted trash items for good.
@@ -66,6 +68,7 @@ impl Action {
             Action::Trash => "Trash",
             Action::Bookmark => "Add Bookmark",
             Action::RemoveBookmark => "Remove bookmark",
+            Action::Unmount => "Unmount",
             Action::Restore => "Restore",
             Action::Purge => "Delete permanently",
             Action::EmptyTrash => "Empty trash",
@@ -335,6 +338,9 @@ pub struct App {
     pub sidebar_focused: bool,
     /// Selected location: an index into bookmarks, then devices.
     pub sidebar_state: ListState,
+    /// Folder of the location last opened from the sidebar: a bookmark or a
+    /// device's mount point.
+    opened_location: Option<PathBuf>,
     /// Device awaiting confirmation in the `ConfirmUnmount` menu.
     pub pending_unmount: Option<Device>,
     /// Entries awaiting confirmation in the `ConfirmDelete` menu.
@@ -389,6 +395,7 @@ impl App {
             show_sidebar: true,
             sidebar_focused: false,
             sidebar_state: ListState::default().with_selected(Some(0)),
+            opened_location: None,
             pending_unmount: None,
             pending_delete: Vec::new(),
             trash: None,
@@ -580,6 +587,10 @@ impl App {
     /// clipboard, on how many entries are targeted and on whether the
     /// current folder is already bookmarked. No group is empty.
     pub fn action_groups(&self) -> Vec<Vec<Action>> {
+        let mut device = Vec::new();
+        if self.highlighted_device().is_some_and(Device::is_mounted) {
+            device.push(Action::Unmount);
+        }
         if let Some(view) = &self.trash {
             let mut items = Vec::new();
             if !view.targets().is_empty() {
@@ -589,7 +600,7 @@ impl App {
             if !view.items.is_empty() {
                 empty.push(Action::EmptyTrash);
             }
-            return [items, empty, vec![Action::Quit]]
+            return [items, empty, device, vec![Action::Quit]]
                 .into_iter()
                 .filter(|group| !group.is_empty())
                 .collect();
@@ -627,6 +638,7 @@ impl App {
             vec![Action::Find, Action::Goto],
             vec![Action::Locations, Action::Trash],
             vec![bookmark],
+            device,
             vec![Action::Quit],
         ]
         .into_iter()
@@ -689,23 +701,52 @@ impl App {
         }
     }
 
-    /// Open the selected location: change to a bookmark, with focus back on
-    /// the folder, or mount or unmount a device.
+    /// Folder a location leads to: the bookmark, or the device's mount point.
+    fn location_dir(&self, index: usize) -> Option<&Path> {
+        match self.bookmarks.paths().get(index) {
+            Some(path) => Some(path),
+            None => self
+                .devices
+                .get(index - self.bookmarks.paths().len())?
+                .mountpoint
+                .as_deref(),
+        }
+    }
+
+    /// Location highlighted in the sidebar: the selection while the sidebar
+    /// has focus, otherwise the location last opened while the current
+    /// folder is still inside it.
+    pub fn highlighted_location(&self) -> Option<usize> {
+        if self.sidebar_focused {
+            return self.sidebar_state.selected();
+        }
+        let opened = self
+            .opened_location
+            .as_ref()
+            .filter(|dir| self.trash.is_none() && self.cwd.starts_with(dir))?;
+        (0..self.locations_len()).find(|&i| self.location_dir(i) == Some(opened.as_path()))
+    }
+
+    /// Device highlighted in the sidebar, if a device is.
+    fn highlighted_device(&self) -> Option<&Device> {
+        let index = self.highlighted_location()?;
+        self.devices
+            .get(index.checked_sub(self.bookmarks.paths().len())?)
+    }
+
+    /// Open the selected location: change to a bookmark or a mounted
+    /// device's folder, with focus back on the folder, or mount a device.
     fn open_location(&mut self) {
         let Some(index) = self.sidebar_state.selected() else {
             return;
         };
-        match self.bookmarks.paths().get(index) {
-            Some(path) => {
-                self.trash = None;
-                self.sidebar_focused = false;
-                self.change_dir(path.clone(), None);
-            }
-            None => {
-                if let Some(device) = self.devices.get(index - self.bookmarks.paths().len()) {
-                    self.toggle_mount(device.clone());
-                }
-            }
+        if let Some(dir) = self.location_dir(index).map(Path::to_path_buf) {
+            self.trash = None;
+            self.sidebar_focused = false;
+            self.opened_location = Some(dir.clone());
+            self.change_dir(dir, None);
+        } else if let Some(device) = self.devices.get(index - self.bookmarks.paths().len()) {
+            self.mount(device.clone());
         }
     }
 
@@ -831,6 +872,10 @@ impl App {
             Action::RemoveBookmark => {
                 let result = self.bookmarks.remove(&self.cwd.clone());
                 self.report_bookmark_save(result, "removed bookmark");
+            }
+            Action::Unmount => {
+                self.pending_unmount = self.highlighted_device().cloned();
+                self.open_menu(MenuKind::ConfirmUnmount);
             }
             Action::Restore => {
                 let items = self.trash.as_ref().map(TrashView::targets);
@@ -1048,13 +1093,7 @@ impl App {
         });
     }
 
-    /// Mount `device`, or ask for confirmation before unmounting it.
-    fn toggle_mount(&mut self, device: Device) {
-        if device.is_mounted() {
-            self.pending_unmount = Some(device);
-            self.open_menu(MenuKind::ConfirmUnmount);
-            return;
-        }
+    fn mount(&mut self, device: Device) {
         let message = match devices::mount(&device) {
             Ok(message) => message,
             Err(err) => format!("failed to mount {}: {err}", device.name()),
