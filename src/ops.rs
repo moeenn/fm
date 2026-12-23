@@ -1,8 +1,52 @@
 use std::{
-    fs, io,
+    env, fs,
+    io::{self, Read},
     os::unix,
     path::{Path, PathBuf},
+    process,
 };
+
+/// Whether `path` looks like a text file: its first few KiB hold no NUL
+/// bytes and are valid UTF-8, allowing a character cut off at the end.
+pub fn is_text(path: &Path) -> bool {
+    let mut buf = [0; 8192];
+    let Ok(n) = fs::File::open(path).and_then(|mut f| f.read(&mut buf)) else {
+        return false;
+    };
+    let buf = &buf[..n];
+    if buf.contains(&0) {
+        return false;
+    }
+    match std::str::from_utf8(buf) {
+        Ok(_) => true,
+        Err(err) => err.error_len().is_none(),
+    }
+}
+
+/// Run the first of kak and vim that is installed on `path`, waiting for it
+/// to exit.
+pub fn edit(path: &Path) -> io::Result<()> {
+    for editor in ["kak", "vim"] {
+        match process::Command::new(editor).arg(path).status() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            result => return result.map(|_| ()),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "neither kak nor vim is installed",
+    ))
+}
+
+/// Run the user's shell, or sh when `$SHELL` is unset, in `dir`, waiting for
+/// it to exit.
+pub fn shell(dir: &Path) -> io::Result<()> {
+    let shell = env::var_os("SHELL").unwrap_or_else(|| "sh".into());
+    process::Command::new(shell)
+        .current_dir(dir)
+        .status()
+        .map(|_| ())
+}
 
 /// Copy `src` to `dst`, recursing into folders and recreating symlinks as links.
 pub fn copy(src: &Path, dst: &Path) -> io::Result<()> {

@@ -41,6 +41,8 @@ pub enum Action {
     Goto,
     Locations,
     Trash,
+    /// Run a shell in the current folder.
+    Terminal,
     Bookmark,
     RemoveBookmark,
     /// Unmount the highlighted device.
@@ -66,6 +68,7 @@ impl Action {
             Action::Goto => "Goto",
             Action::Locations => "Locations",
             Action::Trash => "Trash",
+            Action::Terminal => "Open terminal here",
             Action::Bookmark => "Add Bookmark",
             Action::RemoveBookmark => "Remove bookmark",
             Action::Unmount => "Unmount",
@@ -106,6 +109,14 @@ pub enum MenuKind {
     ConfirmPurge,
     /// Yes/No prompt before emptying the trash.
     ConfirmEmpty,
+}
+
+/// A program that takes over the terminal until it exits.
+pub enum Handover {
+    /// Open this text file in the terminal editor.
+    Edit(PathBuf),
+    /// Run an interactive shell in this folder.
+    Shell(PathBuf),
 }
 
 /// Entries of the confirmation menus; the first is selected by default.
@@ -357,6 +368,8 @@ pub struct App {
     pub name_prompt: Option<NamePrompt>,
     /// `Some` while the goto prompt is open.
     pub goto: Option<GotoPrompt>,
+    /// A program the main loop should hand the terminal to.
+    pub handover: Option<Handover>,
     pub should_quit: bool,
     /// Where the folder or trash table was last drawn, for mouse clicks.
     pub body_area: Rect,
@@ -405,6 +418,7 @@ impl App {
             clipboard: None,
             name_prompt: None,
             goto: None,
+            handover: None,
             should_quit: false,
             body_area: Rect::default(),
             menu_layout: None,
@@ -540,10 +554,34 @@ impl App {
         };
         if entry.is_dir {
             self.change_dir(entry.path, None);
+        } else if ops::is_text(&entry.path) {
+            self.handover = Some(Handover::Edit(entry.path));
         } else if let Err(err) = open::that_detached(&entry.path) {
             self.status = Some(format!("failed to open {}: {err}", entry.name));
         } else {
             self.status = Some(format!("opened {}", entry.name));
+        }
+    }
+
+    /// Report how `handover` went and re-read the folder, since the program
+    /// may have changed or created files.
+    pub fn finish_handover(&mut self, handover: &Handover, result: io::Result<()>) {
+        match handover {
+            Handover::Edit(path) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                let shown = name.as_deref().unwrap_or_default();
+                self.status = Some(match result {
+                    Ok(()) => format!("edited {shown}"),
+                    Err(err) => format!("failed to edit {shown}: {err}"),
+                });
+                self.reload(name.as_deref());
+            }
+            Handover::Shell(_) => {
+                if let Err(err) = result {
+                    self.status = Some(format!("failed to open shell: {err}"));
+                }
+                self.reload(None);
+            }
         }
     }
 
@@ -637,7 +675,7 @@ impl App {
             edit,
             vec![Action::Find, Action::Goto],
             vec![Action::Locations, Action::Trash],
-            vec![bookmark],
+            vec![Action::Terminal, bookmark],
             device,
             vec![Action::Quit],
         ]
@@ -865,6 +903,7 @@ impl App {
             Action::Goto => self.goto = Some(GotoPrompt::new(String::new(), &self.cwd)),
             Action::Locations => self.toggle_sidebar(),
             Action::Trash => self.open_trash(),
+            Action::Terminal => self.handover = Some(Handover::Shell(self.cwd.clone())),
             Action::Bookmark => {
                 let result = self.bookmarks.add(self.cwd.clone());
                 self.report_bookmark_save(result, "bookmarked");
@@ -1452,6 +1491,7 @@ impl App {
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Delete if !self.targets().is_empty() => self.run_action(Action::Delete),
             KeyCode::F(2) => self.run_offered(Action::Rename),
+            KeyCode::F(4) => self.run_action(Action::Terminal),
             KeyCode::Char('/') => self.open_menu(MenuKind::Actions),
             _ => {}
         }

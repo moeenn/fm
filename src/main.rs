@@ -17,7 +17,7 @@ use ratatui::{
     },
 };
 
-use app::App;
+use app::{App, Handover};
 
 fn main() -> io::Result<()> {
     // With NO_COLOR set, crossterm emits every colour change as a full SGR
@@ -39,6 +39,25 @@ fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
             Event::Mouse(mouse) => app.handle_mouse(mouse),
             _ => {}
         }
+        if let Some(handover) = app.handover.take() {
+            let result = hand_over(terminal, &handover);
+            app.finish_handover(&handover, result);
+        }
     }
     Ok(())
+}
+
+/// Hand the terminal to the program `handover` names, taking it back
+/// afterwards.
+fn hand_over(terminal: &mut DefaultTerminal, handover: &Handover) -> io::Result<()> {
+    execute!(io::stdout(), DisableMouseCapture)?;
+    ratatui::restore();
+    let result = match handover {
+        Handover::Edit(path) => ops::edit(path),
+        Handover::Shell(dir) => ops::shell(dir),
+    };
+    *terminal = ratatui::init();
+    execute!(io::stdout(), EnableMouseCapture)?;
+    terminal.clear()?;
+    result
 }
