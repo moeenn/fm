@@ -6,15 +6,15 @@ use ratatui::style::Color;
 pub struct Config {
     /// Show dotfiles on startup.
     pub show_hidden: bool,
-    /// Colour of entries marked with space.
-    pub highlight_color: Color,
+    /// Background colour of entries marked with space.
+    pub mark_color: Color,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
             show_hidden: false,
-            highlight_color: Color::Indexed(6),
+            mark_color: Color::Green,
         }
     }
 }

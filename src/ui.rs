@@ -20,17 +20,21 @@ use crate::app::{App, CONFIRM_CHOICES, MenuKind, MenuLayout, Mode, TrashView, bo
 /// Total width of the actions menu, borders included.
 const ACTIONS_MENU_WIDTH: u16 = 60;
 
-/// Colour of borders and separators, and behind selected rows.
+/// Colour of borders and separators.
 const BORDER_COLOR: Color = Color::DarkGray;
 
 /// Borders and separators: dark grey, dimmed further, to recede more than
 /// dimmed text.
 const BORDER: Style = Style::new().fg(BORDER_COLOR).add_modifier(Modifier::DIM);
 
-/// Selected rows of tables, menus and the sidebar: the border colour behind
-/// normal-coloured text. Only the background is set, so marked rows keep
-/// their colour when selected.
-const SELECTION: Style = Style::new().bg(BORDER_COLOR);
+/// Selected rows of tables, menus and the sidebar: the terminal's blue
+/// behind text in the terminal's background colour. Terminals have no colour
+/// name for their background, so blue text on the default background is
+/// reversed. Marked rows stay bold when selected.
+const SELECTION: Style = Style::new()
+    .fg(Color::Blue)
+    .bg(Color::Reset)
+    .add_modifier(Modifier::REVERSED);
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [main, footer] =
@@ -89,7 +93,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     app.body_area = body;
     if let Some(view) = app.trash.as_mut() {
-        draw_trash(frame, body, view, app.highlight_color);
+        draw_trash(frame, body, view, app.mark_color);
     } else {
         draw_entries(frame, body, app);
     }
@@ -274,12 +278,14 @@ fn draw_entries(frame: &mut Frame, body: Rect, app: &mut App) {
             Cell::from(format!(" {}", entry.display_name())),
             Cell::from(Line::styled(format!("{size} "), size_style).right_aligned()),
         ]);
-        // Marked rows keep their colour when selected, so the highlight shows it.
+        // Reversed like the selection: the mark colour behind text in the
+        // terminal's background colour. Marked rows stay bold when selected.
         if app.is_marked(entry) {
             row.style(
                 Style::new()
-                    .fg(app.highlight_color)
-                    .add_modifier(Modifier::BOLD),
+                    .fg(app.mark_color)
+                    .bg(Color::Reset)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
             )
         // Selected rows keep default colours so the highlight is consistent.
         } else if entry.is_hidden() && selected != Some(i) {
@@ -295,7 +301,7 @@ fn draw_entries(frame: &mut Frame, body: Rect, app: &mut App) {
 }
 
 /// Render the trash screen: name and original folder of each item.
-fn draw_trash(frame: &mut Frame, body: Rect, view: &mut TrashView, highlight_color: Color) {
+fn draw_trash(frame: &mut Frame, body: Rect, view: &mut TrashView, mark_color: Color) {
     if view.items.is_empty() {
         frame.render_widget(
             Paragraph::new(" Trash is empty").style(Style::new().add_modifier(Modifier::DIM)),
@@ -317,12 +323,14 @@ fn draw_trash(frame: &mut Frame, body: Rect, view: &mut TrashView, highlight_col
             Cell::from(format!(" {}", item.display_name())),
             Cell::from(Span::styled(folder, detail_style)),
         ]);
-        // Marked rows keep their colour when selected, so the highlight shows it.
+        // Reversed like the selection: the mark colour behind text in the
+        // terminal's background colour. Marked rows stay bold when selected.
         if view.is_marked(item) {
             row.style(
                 Style::new()
-                    .fg(highlight_color)
-                    .add_modifier(Modifier::BOLD),
+                    .fg(mark_color)
+                    .bg(Color::Reset)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
             )
         } else {
             row

@@ -362,7 +362,7 @@ pub struct App {
     pub pending_purge: Vec<TrashItem>,
     /// Entries of the current folder marked with space.
     marked: HashSet<PathBuf>,
-    pub highlight_color: Color,
+    pub mark_color: Color,
     clipboard: Option<Clipboard>,
     /// `Some` while the duplicate or rename prompt is open.
     pub name_prompt: Option<NamePrompt>,
@@ -414,7 +414,7 @@ impl App {
             trash: None,
             pending_purge: Vec::new(),
             marked: HashSet::new(),
-            highlight_color: config.highlight_color,
+            mark_color: config.mark_color,
             clipboard: None,
             name_prompt: None,
             goto: None,
