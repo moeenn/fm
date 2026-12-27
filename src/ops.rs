@@ -23,10 +23,10 @@ pub fn is_text(path: &Path) -> bool {
     }
 }
 
-/// Run the first of kak and vim that is installed on `path`, waiting for it
+/// Run the first of vim and kak that is installed on `path`, waiting for it
 /// to exit.
 pub fn edit(path: &Path) -> io::Result<()> {
-    for editor in ["kak", "vim"] {
+    for editor in ["vim", "kak"] {
         match process::Command::new(editor).arg(path).status() {
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             result => return result.map(|_| ()),
@@ -34,7 +34,7 @@ pub fn edit(path: &Path) -> io::Result<()> {
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "neither kak nor vim is installed",
+        "neither vim nor kak is installed",
     ))
 }
 

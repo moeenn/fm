@@ -109,6 +109,8 @@ pub enum MenuKind {
     ConfirmPurge,
     /// Yes/No prompt before emptying the trash.
     ConfirmEmpty,
+    /// Yes/No prompt before bookmarking the current folder.
+    ConfirmBookmark,
 }
 
 /// A program that takes over the terminal until it exits.
@@ -1169,7 +1171,8 @@ impl App {
             MenuKind::ConfirmUnmount
             | MenuKind::ConfirmDelete
             | MenuKind::ConfirmPurge
-            | MenuKind::ConfirmEmpty => CONFIRM_CHOICES.len(),
+            | MenuKind::ConfirmEmpty
+            | MenuKind::ConfirmBookmark => CONFIRM_CHOICES.len(),
         };
         let Some(menu) = self.menu.as_mut() else {
             return;
@@ -1215,6 +1218,11 @@ impl App {
                     MenuKind::ConfirmEmpty => {
                         if CONFIRM_CHOICES[index] == "Yes" {
                             self.empty_trash();
+                        }
+                    }
+                    MenuKind::ConfirmBookmark => {
+                        if CONFIRM_CHOICES[index] == "Yes" {
+                            self.run_action(Action::Bookmark);
                         }
                     }
                 }
@@ -1456,13 +1464,50 @@ impl App {
             'f' => self.run_action(Action::Find),
             'g' => self.run_action(Action::Goto),
             't' => self.run_action(Action::Trash),
-            'b' => self.run_offered(Action::Bookmark),
+            'b' => {
+                if self.actions().contains(&Action::Bookmark) {
+                    self.open_menu(MenuKind::ConfirmBookmark);
+                }
+            }
             'x' => self.run_offered(Action::Cut),
             'c' => self.run_offered(Action::Copy),
             'p' => self.run_offered(Action::Paste),
             _ => return false,
         }
         true
+    }
+
+    /// Key that runs `action` in the view the actions menu was opened from,
+    /// if there is one.
+    pub fn shortcut(&self, action: Action) -> Option<&'static str> {
+        if self.trash.is_some() && !self.sidebar_focused {
+            return (action == Action::Purge).then_some("Del");
+        }
+        let letter = match action {
+            Action::Quit => "q",
+            Action::Locations => "l",
+            Action::Find => "f",
+            Action::Goto => "g",
+            Action::Trash => "t",
+            Action::Bookmark => "b",
+            Action::Cut => "x",
+            Action::Copy => "c",
+            Action::Paste => "p",
+            _ => "",
+        };
+        if !letter.is_empty() && self.mode == Mode::Normal {
+            return Some(letter);
+        }
+        // Function keys and Delete only reach the folder view.
+        if self.sidebar_focused {
+            return None;
+        }
+        match action {
+            Action::Delete => Some("Del"),
+            Action::Rename => Some("F2"),
+            Action::Terminal => Some("F4"),
+            _ => None,
+        }
     }
 
     /// Run `action` if the actions menu currently offers it.

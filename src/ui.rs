@@ -176,8 +176,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     indices.push(None);
                 }
                 for action in group {
-                    items.push(ListItem::new(format!(" {}", action.label())));
-                    indices.push(Some(indices.iter().flatten().count()));
+                    let index = indices.iter().flatten().count();
+                    items.push(action_item(
+                        action.label(),
+                        app.shortcut(action),
+                        inner,
+                        selected == Some(index),
+                    ));
+                    indices.push(Some(index));
                 }
             }
             lines = Some(indices);
@@ -235,6 +241,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .collect();
             (
                 " Permanently delete everything in trash? ".to_string(),
+                items,
+                ACTIONS_MENU_WIDTH,
+            )
+        }
+        MenuKind::ConfirmBookmark => {
+            let items = CONFIRM_CHOICES
+                .iter()
+                .map(|c| ListItem::new(format!(" {c}")))
+                .collect();
+            (
+                format!(" Bookmark {}? ", bookmark_name(&app.cwd)),
                 items,
                 ACTIONS_MENU_WIDTH,
             )
@@ -360,6 +377,33 @@ fn scroll(state: &mut TableState, len: usize, height: u16) -> (Range<usize>, Tab
 /// A dimmed horizontal rule between groups of menu items.
 fn separator(width: usize) -> ListItem<'static> {
     ListItem::new("─".repeat(width)).style(BORDER)
+}
+
+/// An actions menu entry `width` columns wide: its label, and its shortcut
+/// dimmed on the right.
+fn action_item(
+    label: &str,
+    shortcut: Option<&str>,
+    width: usize,
+    selected: bool,
+) -> ListItem<'static> {
+    let Some(shortcut) = shortcut else {
+        return ListItem::new(format!(" {label}"));
+    };
+    let gap = width
+        .saturating_sub(label.chars().count() + shortcut.chars().count() + 2)
+        .max(2);
+    // Selected items keep default colours so the highlight is consistent.
+    let style = if selected {
+        Style::new()
+    } else {
+        Style::new().add_modifier(Modifier::DIM)
+    };
+    ListItem::new(Line::from(vec![
+        Span::raw(format!(" {label}{}", " ".repeat(gap))),
+        Span::styled(shortcut.to_string(), style),
+        Span::raw(" "),
+    ]))
 }
 
 /// A bordered block for popups, with dimmed borders but not titles.
